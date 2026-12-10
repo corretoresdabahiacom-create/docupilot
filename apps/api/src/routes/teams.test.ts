@@ -4,7 +4,6 @@ import {
   createTestEnv,
   pdfBytes,
   registerUser,
-  schema,
   setSetting,
   syncWorkspaceToLegacy,
   type TestEnv,
@@ -497,7 +496,7 @@ describe('pastas compartilhadas e permissões por membro', () => {
     expect(list.json.grants).toHaveLength(1);
 
     await owner.client.request('DELETE', `${W()}/members/${s.editor.userId}`);
-    const left = await env.db.select().from(schema.folderMembers);
+    const left = await env.fs.query(`workspaces/${owner.workspaceId}/folderGrants`);
     expect(left).toHaveLength(0);
   });
 

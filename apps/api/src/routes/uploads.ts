@@ -16,12 +16,13 @@ import {
   documentMetadata,
   documents,
   documentVersions,
-  folders,
   uploads,
   workspaceMembers,
   workspaces,
 } from '../db/schema';
 import { assertFolderAccess, getFolderAccess } from '../access';
+import { requireFirestore } from '../firestoreDeps';
+import { getFolder } from '../store/folders';
 import { AppError, notFound } from '../errors';
 import { auditEntry, clientIp, parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
@@ -239,12 +240,9 @@ uploadRoutes.post('/:workspaceId/uploads', requireWorkspacePermission('edit'), a
   }
 
   if (!input.documentId && folderId) {
-    const folder = await db
-      .select({ id: folders.id })
-      .from(folders)
-      .where(and(eq(folders.id, folderId), eq(folders.workspaceId, workspaceId)))
-      .limit(1);
-    if (folder.length === 0) throw notFound();
+    if (!(await getFolder(requireFirestore(c.get('deps')), workspaceId, folderId))) {
+      throw notFound();
+    }
   }
 
   const uploadId = crypto.randomUUID();

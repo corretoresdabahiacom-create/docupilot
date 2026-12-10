@@ -17,13 +17,14 @@ import {
   documentPages,
   documents,
   documentVersions,
-  folders,
   usageRecords,
   workspaces,
 } from '../db/schema';
 import { assertFolderAccess, getFolderAccess, loadAccessibleDocument } from '../access';
 import { deleteDocumentCascade } from '../documentOps';
 import { AppError, notFound } from '../errors';
+import { requireFirestore } from '../firestoreDeps';
+import { getFolder } from '../store/folders';
 import { auditEntry, parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
 import { requireWorkspacePermission } from '../middleware/workspace';
@@ -184,12 +185,9 @@ documentRoutes.patch(
     const input = await parseBody(c, documentPatchSchema);
     const doc = await loadAccessibleDocument(c, c.req.param('documentId'));
     if (input.folderId) {
-      const f = await db
-        .select({ id: folders.id })
-        .from(folders)
-        .where(and(eq(folders.id, input.folderId), eq(folders.workspaceId, workspaceId)))
-        .limit(1);
-      if (f.length === 0) throw notFound();
+      if (!(await getFolder(requireFirestore(c.get('deps')), workspaceId, input.folderId))) {
+        throw notFound();
+      }
     }
     // Mover para uma pasta restrita exige poder editar nela (a origem já foi checada).
     if (input.folderId) await assertFolderAccess(c, input.folderId, 'edit');

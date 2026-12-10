@@ -82,11 +82,17 @@ describe('emissão da URL assinada', () => {
 
   it('recusa pasta de outro workspace', async () => {
     const other = await registerUser(env, 'other@example.com');
-    const [folder] = await env.db
-      .insert(schema.folders)
-      .values({ workspaceId: other.workspaceId, name: 'x', createdBy: other.userId })
-      .returning();
-    expect((await requestUpload(owner.client, { folderId: folder!.id })).status).toBe(404);
+    const folderId = crypto.randomUUID();
+    await env.fs.set(`workspaces/${other.workspaceId}/folders/${folderId}`, {
+      parentId: null,
+      name: 'x',
+      depth: 1,
+      restricted: false,
+      createdBy: other.userId,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    expect((await requestUpload(owner.client, { folderId })).status).toBe(404);
   });
 });
 

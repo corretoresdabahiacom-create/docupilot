@@ -1,9 +1,12 @@
 import { and, eq } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { Permission, Role } from '@docupilot/shared';
-import { documents, folderMembers, folders } from './db/schema';
+import { documents } from './db/schema';
+import type { Firestore } from './firestore/client';
+import { grantsOfUser, listFolders } from './store/folders';
 import { forbidden, notFound } from './errors';
-import type { AppVariables, Db } from './types';
+import { requireFirestore } from './firestoreDeps';
+import type { AppVariables } from './types';
 
 /**
  * Acesso por pasta (Fase 7). Uma pasta `restricted` (e toda a sua subárvore) só é vista por
@@ -27,7 +30,7 @@ const PRIVILEGED: readonly Role[] = ['owner', 'admin', 'manager'];
 const MUTATING: readonly Permission[] = ['edit', 'delete', 'share', 'manage_members'];
 
 export async function computeFolderAccess(
-  db: Db,
+  fs: Firestore,
   workspaceId: string,
   userId: string,
   role: Role,
@@ -35,18 +38,11 @@ export async function computeFolderAccess(
   if (PRIVILEGED.includes(role)) {
     return { privileged: true, level: () => 'edit', hiddenIds: [] };
   }
-  const all = await db
-    .select({ id: folders.id, parentId: folders.parentId, restricted: folders.restricted })
-    .from(folders)
-    .where(eq(folders.workspaceId, workspaceId));
+  const all = await listFolders(fs, workspaceId);
   const restrictedIds = all.filter((f) => f.restricted).map((f) => f.id);
   const grants = new Map<string, 'view' | 'edit'>();
   if (restrictedIds.length > 0) {
-    const rows = await db
-      .select({ folderId: folderMembers.folderId, access: folderMembers.access })
-      .from(folderMembers)
-      .where(eq(folderMembers.userId, userId));
-    for (const r of rows) {
+    for (const r of await grantsOfUser(fs, workspaceId, userId)) {
       if (restrictedIds.includes(r.folderId) && (r.access === 'view' || r.access === 'edit')) {
         grants.set(r.folderId, r.access);
       }
@@ -108,7 +104,7 @@ export async function getFolderAccess(c: Ctx): Promise<FolderAccess> {
   if (cached) return cached;
   const member = c.get('member');
   const access = await computeFolderAccess(
-    c.get('deps').db,
+    requireFirestore(c.get('deps')),
     member.workspaceId,
     c.get('user').id,
     member.role,

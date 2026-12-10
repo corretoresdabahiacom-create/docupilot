@@ -215,7 +215,7 @@ export const documents = pgTable(
   {
     id: id(),
     workspaceId: fk('workspace_id').references(() => workspaces.id, { onDelete: 'cascade' }),
-    folderId: text('folder_id').references(() => folders.id, { onDelete: 'set null' }),
+    folderId: text('folder_id'),
     name: text('name').notNull(),
     mime: text('mime').notNull(),
     status: text('status').notNull().default('needs_text'),

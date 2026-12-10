@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   folderCreateSchema,
@@ -7,39 +7,18 @@ import {
   MAX_FOLDERS_PER_WORKSPACE,
 } from '@docupilot/shared';
 import { assertFolderAccess, getFolderAccess } from '../access';
-import { runBatch } from '../db/batch';
-import { documents, folders } from '../db/schema';
+import { documents } from '../db/schema';
 import { AppError, notFound } from '../errors';
-import { auditEntry, parseBody } from '../http';
+import { requireFirestore } from '../firestoreDeps';
+import { parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
 import { requireWorkspacePermission } from '../middleware/workspace';
-import type { AppVariables, Db } from '../types';
+import { auditWrite } from '../store/identity';
+import { folderPath, listFolders, type FolderRow } from '../store/folders';
+import type { AppVariables } from '../types';
 
 export const folderRoutes = new Hono<{ Variables: AppVariables }>();
 folderRoutes.use('*', requireAuth);
-
-type FolderRow = {
-  id: string;
-  parentId: string | null;
-  name: string;
-  depth: number;
-  restricted: boolean;
-};
-
-async function listFolders(db: Db, workspaceId: string): Promise<FolderRow[]> {
-  return db
-    .select({
-      id: folders.id,
-      parentId: folders.parentId,
-      name: folders.name,
-      depth: folders.depth,
-      restricted: folders.restricted,
-    })
-    .from(folders)
-    .where(eq(folders.workspaceId, workspaceId))
-    .orderBy(asc(folders.name))
-    .limit(MAX_FOLDERS_PER_WORKSPACE + 1);
-}
 
 function nameTaken(all: FolderRow[], parentId: string | null, name: string, exceptId?: string) {
   const lower = name.toLocaleLowerCase();
@@ -67,7 +46,7 @@ function subtree(all: FolderRow[], rootId: string): { ids: string[]; height: num
 
 folderRoutes.get('/:workspaceId/folders', requireWorkspacePermission('read'), async (c) => {
   const access = await getFolderAccess(c);
-  const rows = await listFolders(c.get('deps').db, c.get('member').workspaceId);
+  const rows = await listFolders(requireFirestore(c.get('deps')), c.get('member').workspaceId);
   const hidden = new Set(access.hiddenIds);
   return c.json({
     folders: rows
@@ -77,11 +56,11 @@ folderRoutes.get('/:workspaceId/folders', requireWorkspacePermission('read'), as
 });
 
 folderRoutes.post('/:workspaceId/folders', requireWorkspacePermission('edit'), async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { workspaceId } = c.get('member');
   const input = await parseBody(c, folderCreateSchema);
   const parentId = input.parentId ?? null;
-  const all = await listFolders(db, workspaceId);
+  const all = await listFolders(fs, workspaceId);
   if (all.length >= MAX_FOLDERS_PER_WORKSPACE) {
     throw new AppError('QUOTA_EXCEEDED', 429, 'Limite de pastas do workspace atingido.');
   }
@@ -104,22 +83,31 @@ folderRoutes.post('/:workspaceId/folders', requireWorkspacePermission('edit'), a
   }
   const user = c.get('user');
   const folderId = crypto.randomUUID();
-  await runBatch(db, [
-    db.insert(folders).values({
-      id: folderId,
-      workspaceId,
-      parentId,
-      name: input.name,
-      depth,
-      createdBy: user.id,
-    }),
-    auditEntry(db, {
-      userId: user.id,
-      workspaceId,
-      action: 'folder.created',
-      targetType: 'folder',
-      targetId: folderId,
-    }),
+  const now = Date.now();
+  await fs.commit([
+    {
+      op: 'create',
+      path: folderPath(workspaceId, folderId),
+      data: {
+        parentId,
+        name: input.name,
+        depth,
+        restricted: false,
+        createdBy: user.id,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    auditWrite(
+      {
+        userId: user.id,
+        workspaceId,
+        action: 'folder.created',
+        targetType: 'folder',
+        targetId: folderId,
+      },
+      now,
+    ),
   ]);
   return c.json({ folder: { id: folderId, parentId, name: input.name, depth } }, 201);
 });
@@ -128,11 +116,11 @@ folderRoutes.patch(
   '/:workspaceId/folders/:folderId',
   requireWorkspacePermission('edit'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const user = c.get('user');
     const input = await parseBody(c, folderUpdateSchema);
-    const all = await listFolders(db, workspaceId);
+    const all = await listFolders(fs, workspaceId);
     const folder = all.find((f) => f.id === c.req.param('folderId'));
     if (!folder) throw notFound();
     await assertFolderAccess(c, folder.id, 'edit');
@@ -167,34 +155,35 @@ folderRoutes.patch(
     }
 
     const delta = newDepth - folder.depth;
-    const queries: unknown[] = [
-      db
-        .update(folders)
-        .set({ name: newName, parentId: newParent, depth: newDepth, updatedAt: Date.now() })
-        .where(eq(folders.id, folder.id)),
-    ];
-    const descendants = ids.filter((id) => id !== folder.id);
-    if (delta !== 0) {
-      // Postgres limita a 65.535 parâmetros por query; mantemos blocos pequenos.
-      for (let i = 0; i < descendants.length; i += 80) {
-        queries.push(
-          db
-            .update(folders)
-            .set({ depth: sql`${folders.depth} + ${delta}` })
-            .where(inArray(folders.id, descendants.slice(i, i + 80))),
-        );
-      }
-    }
-    queries.push(
-      auditEntry(db, {
-        userId: user.id,
-        workspaceId,
-        action: 'folder.updated',
-        targetType: 'folder',
-        targetId: folder.id,
-      }),
-    );
-    await runBatch(db, queries);
+    const now = Date.now();
+    const byId = new Map(all.map((f) => [f.id, f]));
+    // Pasta + subárvore + auditoria num lote só (a profundidade nunca fica pela metade).
+    await fs.commit([
+      {
+        op: 'update',
+        path: folderPath(workspaceId, folder.id),
+        data: { name: newName, parentId: newParent, depth: newDepth, updatedAt: now },
+      },
+      ...(delta === 0
+        ? []
+        : ids
+            .filter((id) => id !== folder.id)
+            .map((id) => ({
+              op: 'update' as const,
+              path: folderPath(workspaceId, id),
+              data: { depth: byId.get(id)!.depth + delta },
+            }))),
+      auditWrite(
+        {
+          userId: user.id,
+          workspaceId,
+          action: 'folder.updated',
+          targetType: 'folder',
+          targetId: folder.id,
+        },
+        now,
+      ),
+    ]);
     return c.json({
       folder: { id: folder.id, parentId: newParent, name: newName, depth: newDepth },
     });
@@ -206,23 +195,17 @@ folderRoutes.delete(
   requireWorkspacePermission('delete'),
   async (c) => {
     const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const user = c.get('user');
     const folderId = c.req.param('folderId');
-    const folder = (
-      await db
-        .select({ id: folders.id })
-        .from(folders)
-        .where(and(eq(folders.id, folderId), eq(folders.workspaceId, workspaceId)))
-        .limit(1)
-    )[0];
-    if (!folder) throw notFound();
-    await assertFolderAccess(c, folder.id, 'delete');
-    const child = await db
-      .select({ id: folders.id })
-      .from(folders)
-      .where(and(eq(folders.workspaceId, workspaceId), eq(folders.parentId, folderId)))
-      .limit(1);
+    if (!(await fs.get(folderPath(workspaceId, folderId)))) throw notFound();
+    await assertFolderAccess(c, folderId, 'delete');
+    const child = await fs.query(`workspaces/${workspaceId}/folders`, {
+      where: [{ field: 'parentId', op: '==', value: folderId }],
+      limit: 1,
+    });
+    // TRANSITÓRIO: documentos ainda no Postgres até a fatia de documentos migrar.
     const doc = await db
       .select({ id: documents.id })
       .from(documents)
@@ -231,9 +214,9 @@ folderRoutes.delete(
     if (child.length > 0 || doc.length > 0) {
       throw new AppError('CONFLICT', 409, 'A pasta não está vazia.');
     }
-    await runBatch(db, [
-      db.delete(folders).where(eq(folders.id, folderId)),
-      auditEntry(db, {
+    await fs.commit([
+      { op: 'delete', path: folderPath(workspaceId, folderId) },
+      auditWrite({
         userId: user.id,
         workspaceId,
         action: 'folder.deleted',

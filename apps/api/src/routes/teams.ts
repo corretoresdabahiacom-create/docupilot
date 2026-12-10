@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   canAssignRole,
@@ -13,8 +13,8 @@ import {
   workspaceCreateSchema,
 } from '@docupilot/shared';
 import { randomToken, sha256Hex } from '../auth/crypto';
-import { runBatch } from '../db/batch';
-import { documentVersions, folderMembers, folders } from '../db/schema';
+import { documentVersions } from '../db/schema';
+import { folderPath, getFolder, grantPath, grantsOfFolder, grantsPath } from '../store/folders';
 import { AppError, forbidden, notFound } from '../errors';
 import type { Write } from '../firestore/client';
 import { requireFirestore } from '../firestoreDeps';
@@ -261,7 +261,6 @@ teamRoutes.delete(
     return requireWorkspacePermission('manage_members')(c, next);
   },
   async (c) => {
-    const { db } = c.get('deps');
     const fs = requireFirestore(c.get('deps'));
     const { workspaceId, role: actorRole } = c.get('member');
     const me = c.get('user');
@@ -285,17 +284,13 @@ teamRoutes.delete(
         targetId: userId,
       }),
     ]);
-    // TRANSITÓRIO: as concessões de pasta ainda estão no Postgres (somem na fatia de pastas).
-    await runBatch(db, [
-      db
-        .delete(folderMembers)
-        .where(
-          and(
-            eq(folderMembers.userId, userId),
-            sql`${folderMembers.folderId} IN (SELECT id FROM folders WHERE workspace_id = ${workspaceId})`,
-          ),
-        ),
-    ]);
+    // Concessões de pasta do membro neste workspace caem junto com o acesso.
+    const grants = await fs.query(grantsPath(workspaceId), {
+      where: [{ field: 'userId', op: '==', value: userId }],
+    });
+    if (grants.length) {
+      await fs.commit(grants.map((g) => ({ op: 'delete' as const, path: g.path })));
+    }
     return c.json({ ok: true });
   },
 );
@@ -596,15 +591,8 @@ function safeJson(s: string): unknown {
 // vêm do Firestore.
 
 async function loadFolder(c: Parameters<typeof requireAuth>[0], folderId: string) {
-  const { db } = c.get('deps');
   const { workspaceId } = c.get('member');
-  const f = (
-    await db
-      .select({ id: folders.id, restricted: folders.restricted })
-      .from(folders)
-      .where(and(eq(folders.id, folderId), eq(folders.workspaceId, workspaceId)))
-      .limit(1)
-  )[0];
+  const f = await getFolder(requireFirestore(c.get('deps')), workspaceId, folderId);
   if (!f) throw notFound();
   return f;
 }
@@ -614,14 +602,11 @@ teamRoutes.get(
   requireAuth,
   requireWorkspacePermission('share'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const folder = await loadFolder(c, c.req.param('folderId'));
-    const rows = await db
-      .select({ userId: folderMembers.userId, access: folderMembers.access })
-      .from(folderMembers)
-      .where(eq(folderMembers.folderId, folder.id));
+    const rows = await grantsOfFolder(fs, c.get('member').workspaceId, folder.id);
     const users = await getUsers(
-      requireFirestore(c.get('deps')),
+      fs,
       rows.map((r) => r.userId),
     );
     const grants = rows
@@ -636,24 +621,27 @@ teamRoutes.put(
   requireAuth,
   requireWorkspacePermission('share'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const input = await parseBody(c, folderRestrictSchema);
     const folder = await loadFolder(c, c.req.param('folderId'));
-    await runBatch(db, [
-      db
-        .update(folders)
-        .set({ restricted: input.restricted, updatedAt: Date.now() })
-        .where(eq(folders.id, folder.id)),
-    ]);
-    await requireFirestore(c.get('deps')).commit([
-      auditWrite({
-        userId: c.get('user').id,
-        workspaceId,
-        action: input.restricted ? 'folder.restricted' : 'folder.unrestricted',
-        targetType: 'folder',
-        targetId: folder.id,
-      }),
+    const now = Date.now();
+    await fs.commit([
+      {
+        op: 'update',
+        path: folderPath(workspaceId, folder.id),
+        data: { restricted: input.restricted, updatedAt: now },
+      },
+      auditWrite(
+        {
+          userId: c.get('user').id,
+          workspaceId,
+          action: input.restricted ? 'folder.restricted' : 'folder.unrestricted',
+          targetType: 'folder',
+          targetId: folder.id,
+        },
+        now,
+      ),
     ]);
     return c.json({ restricted: input.restricted });
   },
@@ -664,31 +652,37 @@ teamRoutes.put(
   requireAuth,
   requireWorkspacePermission('share'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const userId = c.req.param('userId');
     const input = await parseBody(c, folderGrantSchema);
     const folder = await loadFolder(c, c.req.param('folderId'));
     // A concessão só vale para quem é membro DESTE workspace.
     await targetMember(c, userId);
-    await runBatch(db, [
-      db
-        .insert(folderMembers)
-        .values({ folderId: folder.id, userId, access: input.access, grantedBy: c.get('user').id })
-        .onConflictDoUpdate({
-          target: [folderMembers.folderId, folderMembers.userId],
-          set: { access: input.access, grantedBy: c.get('user').id },
-        }),
-    ]);
-    await requireFirestore(c.get('deps')).commit([
-      auditWrite({
-        userId: c.get('user').id,
-        workspaceId,
-        action: 'folder.access_granted',
-        targetType: 'folder',
-        targetId: folder.id,
-        meta: { access: input.access },
-      }),
+    const now = Date.now();
+    await fs.commit([
+      {
+        op: 'set',
+        path: grantPath(workspaceId, folder.id, userId),
+        data: {
+          folderId: folder.id,
+          userId,
+          access: input.access,
+          grantedBy: c.get('user').id,
+          createdAt: now,
+        },
+      },
+      auditWrite(
+        {
+          userId: c.get('user').id,
+          workspaceId,
+          action: 'folder.access_granted',
+          targetType: 'folder',
+          targetId: folder.id,
+          meta: { access: input.access },
+        },
+        now,
+      ),
     ]);
     return c.json({ ok: true });
   },
@@ -699,20 +693,11 @@ teamRoutes.delete(
   requireAuth,
   requireWorkspacePermission('share'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const folder = await loadFolder(c, c.req.param('folderId'));
-    await runBatch(db, [
-      db
-        .delete(folderMembers)
-        .where(
-          and(
-            eq(folderMembers.folderId, folder.id),
-            eq(folderMembers.userId, c.req.param('userId')),
-          ),
-        ),
-    ]);
-    await requireFirestore(c.get('deps')).commit([
+    await fs.commit([
+      { op: 'delete', path: grantPath(workspaceId, folder.id, c.req.param('userId')) },
       auditWrite({
         userId: c.get('user').id,
         workspaceId,
