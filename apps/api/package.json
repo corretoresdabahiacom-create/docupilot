@@ -7,7 +7,8 @@
     "dev": "wrangler dev",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:generate": "drizzle-kit generate"
+    "db:generate": "drizzle-kit generate",
+    "test:firestore": "npx -y firebase-tools@13.29.1 emulators:exec --only firestore --project demo-docupilot \"vitest run src/firestore\""
   },
   "dependencies": {
     "@docupilot/shared": "workspace:*",

@@ -180,3 +180,11 @@ O PDF **não passa pelo servidor** no preenchimento: o navegador baixa a versão
 - **Cota por membro**: soma de `document_versions.size_bytes` por `created_by` no workspace contra `workspace_members.quota_bytes` (nulo = `storageBytesPerMember`, 256 MB). Só em workspace de empresa. Recusa com 429 `QUOTA_EXCEEDED` (`details.scope = member`).
 - **Histórico**: leitura de `audit_logs` por `workspace_id`, com paginação por cursor; exige `share` (owner/admin/manager).
 - **RLS**: a migração `0002` liga RLS em `folder_members` (a `0001` só cobriu as tabelas então existentes).
+
+## D19 — Firestore no lugar do Postgres (Fase 9, EM ANDAMENTO)
+
+- **Decisão (usuário, 2026-12-10):** trocar o banco por Firestore, plano gratuito (Spark), projeto Firebase `docupilor`. Arquivos continuam fora do Firebase Storage (exige Blaze/cartão).
+- **Feito até aqui:** apenas a fundação, em `apps/api/src/firestore/`: codificação de valores, login por service account com Web Crypto (sem SDK), e um cliente REST (`get/set/create/update/delete/increment`, lote atômico, consulta com filtro/ordem/paginação, transação com repetição). Testado **só contra o emulador** (`pnpm --filter @docupilot/api test:firestore`; 9 testes, 8 transações concorrentes sem perda).
+- **Achado:** no emulador, `GET …?transaction=` trava; a leitura dentro de transação usa `documents:batchGet` com a transação no corpo.
+- **NÃO feito:** nenhuma rota usa o Firestore ainda; o app continua em Postgres (PGlite nos testes). Falta o modelo de dados das 46 tabelas, a busca de texto (índice próprio de palavras), cotas/contadores, painel admin, retenção e a migração das ~211 consultas.
+- **Não verificado:** acesso ao Firestore real (falta a service account como segredo), autenticação por JWT contra o Google, limites e cobrança do plano gratuito.
