@@ -212,7 +212,7 @@ describe('criptografia em repouso', () => {
     const id = await create();
     const other = { ...env.config, piiKey: toBase64(crypto.getRandomValues(new Uint8Array(32))) };
     const { createApp } = await import('../app');
-    const app = createApp({ db: env.db, storage: env.storage, config: other });
+    const app = createApp({ db: env.db, fs: env.fs, storage: env.storage, config: other });
     const res = await app.request(`http://localhost/api/me/profiles/${id}`, {
       headers: { cookie: a.client.cookie },
     });

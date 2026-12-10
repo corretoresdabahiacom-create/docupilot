@@ -181,10 +181,23 @@ O PDF **não passa pelo servidor** no preenchimento: o navegador baixa a versão
 - **Histórico**: leitura de `audit_logs` por `workspace_id`, com paginação por cursor; exige `share` (owner/admin/manager).
 - **RLS**: a migração `0002` liga RLS em `folder_members` (a `0001` só cobriu as tabelas então existentes).
 
-## D19 — Firestore no lugar do Postgres (Fase 9, EM ANDAMENTO)
+## D19 — Firestore no lugar do Postgres (Fase 9, EM ANDAMENTO, branch `fase9-firestore`)
 
-- **Decisão (usuário, 2026-12-10):** trocar o banco por Firestore, plano gratuito (Spark), projeto Firebase `docupilor`. Arquivos continuam fora do Firebase Storage (exige Blaze/cartão).
-- **Feito até aqui:** apenas a fundação, em `apps/api/src/firestore/`: codificação de valores, login por service account com Web Crypto (sem SDK), e um cliente REST (`get/set/create/update/delete/increment`, lote atômico, consulta com filtro/ordem/paginação, transação com repetição). Testado **só contra o emulador** (`pnpm --filter @docupilot/api test:firestore`; 9 testes, 8 transações concorrentes sem perda).
-- **Achado:** no emulador, `GET …?transaction=` trava; a leitura dentro de transação usa `documents:batchGet` com a transação no corpo.
-- **NÃO feito:** nenhuma rota usa o Firestore ainda; o app continua em Postgres (PGlite nos testes). Falta o modelo de dados das 46 tabelas, a busca de texto (índice próprio de palavras), cotas/contadores, painel admin, retenção e a migração das ~211 consultas.
-- **Não verificado:** acesso ao Firestore real (falta a service account como segredo), autenticação por JWT contra o Google, limites e cobrança do plano gratuito.
+- **Decisão (usuário, 2026-12-10):** trocar o banco por Firestore, plano gratuito (Spark), projeto Firebase `docupilor`. Arquivos continuam fora do Firebase Storage (exige Blaze/cartão). O trabalho está na branch `fase9-firestore`; o `main` segue em Postgres e funcionando.
+- **Fundação** (`apps/api/src/firestore/`): codificação de valores, login por service account com Web Crypto, cliente REST (CRUD, lote atômico, incremento atômico, consulta com paginação, transação com repetição), `factory.ts` (emulador ou service account; sem configuração = `null`, R4). Achado: no emulador, `GET …?transaction=` trava; leitura em transação usa `documents:batchGet`.
+- **Modelo de dados da fatia de identidade** (`apps/api/src/store/identity.ts`): `emails/{sha256(email)}` garante e-mail único (o `create` falha se já existe, dentro do mesmo lote do cadastro); `users/{id}` junta usuário e perfil; `sessions/{sha256(token)}` (login = 2 leituras); `workspaces/{id}/members/{uid}` (checagem de permissão = 1 leitura); `users/{uid}/memberships/{wsId}` é cópia para listar os workspaces do usuário; `organizations/…`, `rateLimits/…`, `auditLogs/…`.
+- **Ambiente de teste**: cada teste usa um projeto próprio no emulador (isolamento total). `pnpm --filter @docupilot/api test` sobe o emulador sozinho (`emulators:exec`). **Transitório**: `registerUser`/`addMember` dos testes espelham usuário/workspace no PGlite para as rotas ainda não migradas; some quando a última migrar.
+
+### Estado da migração
+
+| Fatia                                                                                                                  | Estado                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Cliente Firestore, sessão, cadastro/login/logout/`me`, permissão de membro, limite de tentativas, escrita de auditoria | **migrado e testado no emulador** (`auth.test.ts` 20/20)                |
+| Equipe: empresas, convites, membros, pastas restritas, histórico (`teams.ts`, `access.ts`)                             | **pendente** (21 testes vermelhos de 24)                                |
+| Admin e denúncias (`admin.ts`, `reports.ts`, `retention.ts`, cotas)                                                    | **pendente** (12 de 14 testes vermelhos)                                |
+| Pastas, documentos, uploads, busca, análise, comparação, gerados, workflows, perfis, consentimentos, notificações      | **pendente** (ainda em Postgres; testes verdes só por causa do espelho) |
+| Busca de texto (índice próprio de palavras), contadores do workspace, cotas                                            | **pendente**                                                            |
+
+- **Custo no plano gratuito (não verificado)**: cota diária do Spark de leituras/escritas deve ser confirmada no painel. Cada requisição autenticada gasta 3 leituras (sessão, usuário, membro).
+- **Índices compostos**: consultas com filtro + ordenação em campos diferentes exigem índice composto em produção (o emulador não exige). Ao migrar essas consultas, criar `firestore.indexes.json`.
+- **Não verificado**: nada rodou contra o Firestore real (falta a service account como segredo `FIREBASE_SERVICE_ACCOUNT`) nem em Worker real.

@@ -1,7 +1,7 @@
-import { and, eq, gt } from 'drizzle-orm';
 import { SESSION_TTL_DAYS } from '@docupilot/shared';
-import { sessions, userProfiles, users } from '../db/schema';
-import type { AuthUser, Db } from '../types';
+import type { Firestore } from '../firestore/client';
+import { getUser, sessionPath, sessionWrite } from '../store/identity';
+import type { AuthUser } from '../types';
 import { randomToken, sha256Hex } from './crypto';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -12,23 +12,22 @@ export function cookieName(environment: string): string {
   return environment === 'production' ? '__Host-dp_session' : 'dp_session';
 }
 
-export async function newSessionValues(
-  userId: string,
-  now: number,
-  userAgent: string | null,
-): Promise<{ token: string; row: typeof sessions.$inferInsert }> {
+export interface NewSession {
+  token: string;
+  id: string;
+  tokenHash: string;
+  expiresAt: number;
+  userAgent: string | null;
+}
+
+export async function newSessionValues(now: number, userAgent: string | null): Promise<NewSession> {
   const token = randomToken(32);
   return {
     token,
-    row: {
-      id: crypto.randomUUID(),
-      userId,
-      tokenHash: await sha256Hex(token),
-      createdAt: now,
-      rotatedAt: now,
-      expiresAt: now + SESSION_TTL_DAYS * DAY_MS,
-      userAgent,
-    },
+    id: crypto.randomUUID(),
+    tokenHash: await sha256Hex(token),
+    expiresAt: now + SESSION_TTL_DAYS * DAY_MS,
+    userAgent,
   };
 }
 
@@ -39,52 +38,40 @@ export interface ResolvedSession {
   rotatedToken?: string;
 }
 
+/** 2 leituras (sessão + usuário); só escreve quando rotaciona (no máximo 1 vez por dia). */
 export async function resolveSession(
-  db: Db,
+  fs: Firestore,
   token: string,
   now: number,
 ): Promise<ResolvedSession | null> {
   const tokenHash = await sha256Hex(token);
-  const rows = await db
-    .select({
-      sessionId: sessions.id,
-      rotatedAt: sessions.rotatedAt,
-      userId: users.id,
-      email: users.email,
-      status: users.status,
-      isPlatformAdmin: users.isPlatformAdmin,
-      displayName: userProfiles.displayName,
-    })
-    .from(sessions)
-    .innerJoin(users, eq(users.id, sessions.userId))
-    .innerJoin(userProfiles, eq(userProfiles.userId, users.id))
-    .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, now)))
-    .limit(1);
-  const row = rows[0];
-  if (!row || row.status !== 'active') return null;
+  const s = await fs.get(sessionPath(tokenHash));
+  if (!s || (s.expiresAt as number) <= now) return null;
+  const u = await getUser(fs, s.userId as string);
+  if (!u || u.status !== 'active') return null;
 
   const user: AuthUser = {
-    id: row.userId,
-    email: row.email,
-    displayName: row.displayName,
-    isPlatformAdmin: row.isPlatformAdmin,
+    id: u.id,
+    email: u.email,
+    displayName: u.displayName,
+    isPlatformAdmin: u.isPlatformAdmin,
   };
+  const sessionId = s.id as string;
+  if (now - (s.rotatedAt as number) < ROTATE_AFTER_MS) return { user, sessionId };
 
-  if (now - row.rotatedAt < ROTATE_AFTER_MS) return { user, sessionId: row.sessionId };
-
-  // Rotação: no máximo uma escrita por sessão por dia.
+  // Rotação atômica: cria a sessão com o token novo e apaga a antiga.
   const fresh = randomToken(32);
-  await db
-    .update(sessions)
-    .set({
-      tokenHash: await sha256Hex(fresh),
-      rotatedAt: now,
-      expiresAt: now + SESSION_TTL_DAYS * DAY_MS,
-    })
-    .where(eq(sessions.id, row.sessionId));
-  return { user, sessionId: row.sessionId, rotatedToken: fresh };
+  const freshHash = await sha256Hex(fresh);
+  const expiresAt = now + SESSION_TTL_DAYS * DAY_MS;
+  const create = sessionWrite(
+    u.id,
+    { id: sessionId, tokenHash: freshHash, expiresAt, userAgent: (s.userAgent as string) ?? null },
+    now,
+  );
+  await fs.commit([create, { op: 'delete', path: sessionPath(tokenHash) }]);
+  return { user, sessionId, rotatedToken: fresh };
 }
 
-export async function destroySession(db: Db, token: string): Promise<void> {
-  await db.delete(sessions).where(eq(sessions.tokenHash, await sha256Hex(token)));
+export async function destroySession(fs: Firestore, token: string): Promise<void> {
+  await fs.delete(sessionPath(await sha256Hex(token)));
 }
