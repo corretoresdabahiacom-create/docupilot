@@ -2,10 +2,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   Client,
   createTestEnv,
-  eq,
   pdfBytes,
   registerUser,
   schema,
+  syncWorkspaceToLegacy,
   type TestEnv,
 } from '../test/helpers';
 
@@ -21,6 +21,7 @@ beforeEach(async () => {
   const org = await owner.client.post('/api/organizations', { name: 'Acme Ltda' });
   expect(org.status).toBe(201);
   wsId = org.json.workspace.id;
+  await syncWorkspaceToLegacy(env, wsId);
   counter = 0;
 });
 
@@ -33,6 +34,7 @@ async function join(role: string, email: string, by: Client = owner.client): Pro
   const user = await registerUser(env, email, email.split('@')[0]);
   const acc = await user.client.post('/api/invites/accept', { token: inv.json.invite.token });
   expect(acc.status).toBe(200);
+  await syncWorkspaceToLegacy(env, wsId);
   return user;
 }
 
@@ -111,9 +113,11 @@ describe('convites por link (E2E)', () => {
     expect(path).toBe(`/convite/${token}`);
 
     // No banco só existe o hash do token.
-    const rows = await env.db.select().from(schema.organizationInvites);
+    const rows = await env.fs.query(`workspaces/${wsId}/invites`);
+    const tokenIndex = await env.fs.query('inviteTokens');
     expect(rows).toHaveLength(1);
-    expect(JSON.stringify(rows)).not.toContain(token);
+    expect(tokenIndex).toHaveLength(1);
+    expect(JSON.stringify([rows, tokenIndex])).not.toContain(token);
 
     // A listagem nunca devolve o token.
     const list = await owner.client.get(`${W()}/invites`);
@@ -142,11 +146,8 @@ describe('convites por link (E2E)', () => {
 
     const me = await guest.client.get('/api/auth/me');
     expect(me.json.workspaces.find((w: any) => w.id === wsId)?.role).toBe('editor');
-    const orgMember = await env.db
-      .select()
-      .from(schema.organizationMembers)
-      .where(eq(schema.organizationMembers.userId, guest.userId));
-    expect(orgMember.some((m) => m.role === 'editor')).toBe(true);
+    const orgs = await guest.client.get('/api/organizations');
+    expect(orgs.json.organizations.some((o: any) => o.role === 'editor')).toBe(true);
 
     // Link usado: não vale mais (prévia e novo aceite dão 404).
     expect((await anon.get(`/api/invites/${token}`)).status).toBe(404);
@@ -158,10 +159,9 @@ describe('convites por link (E2E)', () => {
 
   it('convite expirado ou revogado responde 404 igual ao token inexistente', async () => {
     const a = await owner.client.post(`${W()}/invites`, { role: 'viewer' });
-    await env.db
-      .update(schema.organizationInvites)
-      .set({ expiresAt: Date.now() - 1000 })
-      .where(eq(schema.organizationInvites.id, a.json.invite.id));
+    await env.fs.update(`workspaces/${wsId}/invites/${a.json.invite.id}`, {
+      expiresAt: Date.now() - 1000,
+    });
     const guest = await registerUser(env, 'g1@example.com');
     const expired = await guest.client.post('/api/invites/accept', { token: a.json.invite.token });
     expect(expired.status).toBe(404);
@@ -524,6 +524,7 @@ describe('cota por membro', () => {
       quotaBytes: 500,
     });
     expect(set.status).toBe(200);
+    await syncWorkspaceToLegacy(env, wsId); // uploads ainda leem a cota do Postgres
 
     expect((await upload(editor.client, null, 300)).done?.status).toBe(201);
     const over = await upload(editor.client, null, 300);
@@ -542,6 +543,7 @@ describe('cota por membro', () => {
 
     // voltar ao padrão
     await owner.client.request('PATCH', `${W()}/members/${editor.userId}`, { quotaBytes: null });
+    await syncWorkspaceToLegacy(env, wsId);
     expect((await upload(editor.client, null, 300)).done?.status).toBe(201);
   });
 

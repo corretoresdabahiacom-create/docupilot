@@ -132,6 +132,51 @@ async function mirrorToLegacy(
     .values({ workspaceId: a.workspaceId, userId: a.userId, role: 'owner' });
 }
 
+/**
+ * TRANSITÓRIO (Fase 9): replica no PGlite uma empresa/workspace e seus membros (que as rotas de
+ * equipe gravam só no Firestore) para as rotas ainda não migradas. Idempotente.
+ */
+export async function syncWorkspaceToLegacy(env: TestEnv, workspaceId: string) {
+  const ws = await env.fs.get(`workspaces/${workspaceId}`);
+  if (!ws) return;
+  const orgId = ws.organizationId as string;
+  const org = await env.fs.get(`organizations/${orgId}`);
+  const members = await env.fs.query(`workspaces/${workspaceId}/members`);
+  await env.db
+    .insert(schema.organizations)
+    .values({
+      id: orgId,
+      name: org!.name as string,
+      kind: org!.kind as string,
+      ownerUserId: org!.ownerUserId as string,
+    })
+    .onConflictDoNothing();
+  await env.db
+    .insert(schema.workspaces)
+    .values({
+      id: workspaceId,
+      organizationId: orgId,
+      name: ws.name as string,
+      isPersonal: ws.isPersonal === true,
+    })
+    .onConflictDoNothing();
+  for (const m of members) {
+    const role = m.data.role as string;
+    const quotaBytes = (m.data.quotaBytes as number | null) ?? null;
+    await env.db
+      .insert(schema.organizationMembers)
+      .values({ organizationId: orgId, userId: m.id, role })
+      .onConflictDoNothing();
+    await env.db
+      .insert(schema.workspaceMembers)
+      .values({ workspaceId, userId: m.id, role, quotaBytes })
+      .onConflictDoUpdate({
+        target: [schema.workspaceMembers.workspaceId, schema.workspaceMembers.userId],
+        set: { role, quotaBytes },
+      });
+  }
+}
+
 export async function addMember(env: TestEnv, workspaceId: string, userId: string, role: string) {
   const ws = await env.fs.get(`workspaces/${workspaceId}`);
   const now = Date.now();

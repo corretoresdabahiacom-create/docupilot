@@ -127,6 +127,11 @@ export async function registerWrites(a: NewAccount): Promise<Write[]> {
     },
     {
       op: 'create',
+      path: `users/${a.userId}/orgMemberships/${a.orgId}`,
+      data: { role: 'owner', name: a.displayName, kind: 'personal', createdAt: now },
+    },
+    {
+      op: 'create',
       path: `workspaces/${a.workspaceId}`,
       data: {
         organizationId: a.orgId,
@@ -216,4 +221,54 @@ export async function getRateLimit(fs: Firestore, key: string): Promise<RateLimi
         lockedUntil: (d.lockedUntil as number | null) ?? null,
       }
     : null;
+}
+
+export const orgMemberPath = (orgId: string, userId: string) =>
+  `organizations/${orgId}/members/${userId}`;
+export const orgMembershipPath = (userId: string, orgId: string) =>
+  `users/${userId}/orgMemberships/${orgId}`;
+export const inviteTokenPath = (tokenHash: string) => `inviteTokens/${tokenHash}`;
+export const invitePath = (wsId: string, inviteId: string) =>
+  `workspaces/${wsId}/invites/${inviteId}`;
+
+/** Nome de exibição de vários usuários (1 leitura cada; listas pequenas por workspace). */
+export async function getUsers(fs: Firestore, ids: string[]): Promise<Map<string, UserRecord>> {
+  const uniq = [...new Set(ids)];
+  const rows = await Promise.all(uniq.map((id) => getUser(fs, id)));
+  return new Map(rows.filter((u): u is UserRecord => u !== null).map((u) => [u.id, u]));
+}
+
+/** Escritas de um workspace novo: documento, vínculo do dono e a cópia usada na listagem. */
+export function newWorkspaceWrites(a: {
+  workspaceId: string;
+  orgId: string;
+  name: string;
+  ownerId: string;
+  now: number;
+}): Write[] {
+  return [
+    {
+      op: 'create',
+      path: `workspaces/${a.workspaceId}`,
+      data: {
+        organizationId: a.orgId,
+        name: a.name,
+        isPersonal: false,
+        storageBytesUsed: 0,
+        documentCount: 0,
+        textCharsUsed: 0,
+        createdAt: a.now,
+      },
+    },
+    {
+      op: 'create',
+      path: wsMemberPath(a.workspaceId, a.ownerId),
+      data: { role: 'owner', quotaBytes: null, createdAt: a.now },
+    },
+    {
+      op: 'create',
+      path: membershipPath(a.ownerId, a.workspaceId),
+      data: { role: 'owner', name: a.name, isPersonal: false, createdAt: a.now },
+    },
+  ];
 }
