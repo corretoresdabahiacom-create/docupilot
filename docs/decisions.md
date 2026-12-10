@@ -190,14 +190,17 @@ O PDF **não passa pelo servidor** no preenchimento: o navegador baixa a versão
 
 ### Estado da migração
 
-| Fatia                                                                                                                  | Estado                                                                  |
-| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Cliente Firestore, sessão, cadastro/login/logout/`me`, permissão de membro, limite de tentativas, escrita de auditoria | **migrado e testado no emulador** (`auth.test.ts` 20/20)                |
-| Equipe: empresas, convites, membros, pastas restritas, histórico (`teams.ts`, `access.ts`)                             | **pendente** (21 testes vermelhos de 24)                                |
-| Admin e denúncias (`admin.ts`, `reports.ts`, `retention.ts`, cotas)                                                    | **pendente** (12 de 14 testes vermelhos)                                |
-| Pastas, documentos, uploads, busca, análise, comparação, gerados, workflows, perfis, consentimentos, notificações      | **pendente** (ainda em Postgres; testes verdes só por causa do espelho) |
-| Busca de texto (índice próprio de palavras), contadores do workspace, cotas                                            | **pendente**                                                            |
+| Fatia                                                                                                                  | Estado                                                                                                     |
+| ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Cliente Firestore, sessão, cadastro/login/logout/`me`, permissão de membro, limite de tentativas, escrita de auditoria | **migrado e testado no emulador** (`auth.test.ts` 20/20)                                                   |
+| Equipe: empresas, workspaces, membros, convites por link, histórico (`teams.ts`)                                       | **migrado e testado no emulador** (`teams.test.ts` 24/24; uso único do convite em transação; mutação pega) |
+| Concessões de pasta (`folder_members`) e pastas restritas (`access.ts`)                                                | **ainda em Postgres**; a rota já usa membros e auditoria do Firestore                                      |
+| Admin e denúncias (`admin.ts`, `reports.ts`, `retention.ts`, cotas)                                                    | **pendente** (12 de 14 testes vermelhos)                                                                   |
+| Pastas, documentos, uploads, busca, análise, comparação, gerados, workflows, perfis, consentimentos, notificações      | **pendente** (ainda em Postgres; testes verdes só por causa do espelho)                                    |
+| Busca de texto (índice próprio de palavras), contadores do workspace, cotas                                            | **pendente**                                                                                               |
 
 - **Custo no plano gratuito (não verificado)**: cota diária do Spark de leituras/escritas deve ser confirmada no painel. Cada requisição autenticada gasta 3 leituras (sessão, usuário, membro).
+- **Equipe — modelo**: `organizations/{id}` + `members`; `users/{uid}/orgMemberships` (cópia para listar empresas); convites em `workspaces/{ws}/invites/{id}` com índice `inviteTokens/{sha256(token)}` (o token em claro nunca é gravado); o aceite roda em transação (uso único e limite de membros conferidos juntos). O histórico lê `auditLogs` por workspace e exige o índice composto de `apps/api/firestore.indexes.json`, que precisa ser implantado no Firebase.
+- **Transitório na equipe**: uso por membro (`documentVersions`), cotas (`system_settings`) e concessões de pasta ainda vêm do Postgres. A auditoria das rotas ainda não migradas continua no Postgres e **não aparece** no histórico do Firestore até a sua fatia migrar (as ações de pasta da própria equipe já gravam nos dois lugares).
 - **Índices compostos**: consultas com filtro + ordenação em campos diferentes exigem índice composto em produção (o emulador não exige). Ao migrar essas consultas, criar `firestore.indexes.json`.
 - **Não verificado**: nada rodou contra o Firestore real (falta a service account como segredo `FIREBASE_SERVICE_ACCOUNT`) nem em Worker real.
