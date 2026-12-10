@@ -37,6 +37,10 @@ export interface Query {
   where?: { field: string; op: Op; value: Plain }[];
   orderBy?: { field: string; dir?: 'asc' | 'desc' }[];
   limit?: number;
+  /** Pula N documentos (o Firestore cobra a leitura dos pulados: use com limite baixo). */
+  offset?: number;
+  /** Consulta em grupo de coleções: todas as subcoleções com esse nome (exige índice de grupo em produção). */
+  group?: boolean;
   /** Valores dos campos do `orderBy`, para paginar depois do último item da página anterior. */
   startAfter?: Plain[];
 }
@@ -178,29 +182,77 @@ export class Firestore {
   increment = (path: string, f: string, by: number) =>
     this.commit([{ op: 'increment', path, field: f, by }]);
 
+  private filters(where: Query['where']) {
+    return (where ?? []).map((w) => {
+      // Igualdade com null só funciona como filtro unário (fieldFilter com nullValue não casa nada).
+      if (w.value === null && (w.op === '==' || w.op === '!=')) {
+        return {
+          unaryFilter: {
+            field: { fieldPath: field(w.field) },
+            op: w.op === '==' ? 'IS_NULL' : 'IS_NOT_NULL',
+          },
+        };
+      }
+      return {
+        fieldFilter: {
+          field: { fieldPath: field(w.field) },
+          op: OPS[w.op],
+          value: encodeValue(w.value),
+        },
+      };
+    });
+  }
+
+  /** Contagem no servidor (agregação): custa ~1 leitura por 1000 entradas de índice, não 1 por documento. */
+  async count(collectionPath: string, where?: Query['where'], group = false): Promise<number> {
+    const segs = collectionPath.split('/');
+    if (segs.length % 2 !== 1)
+      throw new TypeError(`caminho de coleção inválido: ${collectionPath}`);
+    const parent = segs.length === 1 || group ? this.root : this.name(segs.slice(0, -1).join('/'));
+    const filters = this.filters(where);
+    const rows = await this.call<{ result?: { aggregateFields?: Record<string, FsValue> } }[]>(
+      `${this.base}/${parent}:runAggregationQuery`,
+      {
+        method: 'POST',
+        body: {
+          structuredAggregationQuery: {
+            structuredQuery: {
+              from: [
+                { collectionId: segs[segs.length - 1], ...(group ? { allDescendants: true } : {}) },
+              ],
+              ...(filters.length === 1
+                ? { where: filters[0] }
+                : filters.length > 1
+                  ? { where: { compositeFilter: { op: 'AND', filters } } }
+                  : {}),
+            },
+            aggregations: [{ alias: 'n', count: {} }],
+          },
+        },
+      },
+    );
+    const v = rows[0]?.result?.aggregateFields?.n as { integerValue?: string } | undefined;
+    return Number(v?.integerValue ?? 0);
+  }
+
   async query(
     collectionPath: string,
     q: Query = {},
     tx?: string,
-  ): Promise<{ id: string; data: Doc }[]> {
+  ): Promise<{ id: string; path: string; data: Doc }[]> {
     const segs = collectionPath.split('/');
     if (segs.length % 2 !== 1)
       throw new TypeError(`caminho de coleção inválido: ${collectionPath}`);
     const collectionId = segs[segs.length - 1]!;
-    const parent = segs.length === 1 ? this.root : this.name(segs.slice(0, -1).join('/'));
-    const filters = (q.where ?? []).map((w) => ({
-      fieldFilter: {
-        field: { fieldPath: field(w.field) },
-        op: OPS[w.op],
-        value: encodeValue(w.value),
-      },
-    }));
+    const parent =
+      segs.length === 1 || q.group ? this.root : this.name(segs.slice(0, -1).join('/'));
+    const filters = this.filters(q.where);
     const orderBy = (q.orderBy ?? []).map((o) => ({
       field: { fieldPath: field(o.field) },
       direction: o.dir === 'desc' ? 'DESCENDING' : 'ASCENDING',
     }));
     const structuredQuery: Record<string, unknown> = {
-      from: [{ collectionId }],
+      from: [{ collectionId, ...(q.group ? { allDescendants: true } : {}) }],
       ...(filters.length === 1
         ? { where: filters[0] }
         : filters.length > 1
@@ -208,6 +260,7 @@ export class Firestore {
           : {}),
       ...(orderBy.length ? { orderBy } : {}),
       ...(q.limit ? { limit: q.limit } : {}),
+      ...(q.offset ? { offset: q.offset } : {}),
       ...(q.startAfter
         ? { startAt: { values: q.startAfter.map(encodeValue), before: false } }
         : {}),
@@ -222,6 +275,7 @@ export class Firestore {
       .filter((r) => r.document)
       .map((r) => ({
         id: r.document!.name.split('/').pop()!,
+        path: r.document!.name.slice(this.root.length + 1),
         data: decodeFields(r.document!.fields ?? {}),
       }));
   }
@@ -233,7 +287,7 @@ export class Firestore {
   async transaction<T>(
     fn: (tx: {
       get: (path: string) => Promise<Doc | null>;
-      query: (c: string, q?: Query) => Promise<{ id: string; data: Doc }[]>;
+      query: (c: string, q?: Query) => Promise<{ id: string; path: string; data: Doc }[]>;
       write: (w: Write) => void;
     }) => Promise<T>,
     attempts = 8,

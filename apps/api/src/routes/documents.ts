@@ -437,7 +437,7 @@ documentRoutes.put(
       }
     }
 
-    const quotas = await loadQuotas(db);
+    const quotas = await loadQuotas(c.get('deps').fs);
     if ((await monthlyExtractions(db, workspaceId)) >= quotas.extractionsPerMonth) {
       throw new AppError('QUOTA_EXCEEDED', 429, 'Limite mensal de extrações atingido.');
     }

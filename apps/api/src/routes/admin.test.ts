@@ -5,6 +5,7 @@ import {
   Client,
   createTestEnv,
   eq,
+  makePlatformAdmin,
   pdfBytes,
   registerUser,
   schema,
@@ -20,10 +21,7 @@ let counter = 0;
 beforeEach(async () => {
   env = await createTestEnv();
   admin = await registerUser(env, 'admin@example.com', 'Admin');
-  await env.db
-    .update(schema.users)
-    .set({ isPlatformAdmin: true })
-    .where(eq(schema.users.id, admin.userId));
+  await makePlatformAdmin(env, admin.userId);
   owner = await registerUser(env, 'dono@example.com', 'Dono');
   counter = 0;
 });
@@ -163,6 +161,14 @@ describe('denúncias', () => {
     expect(list.json.graceHours).toBe(REPORT_GRACE_HOURS);
   });
 
+  it('o limite por hora vale mesmo com denúncias simultâneas', async () => {
+    const anon = new Client(env);
+    const res = await Promise.all(Array.from({ length: 9 }, () => report(anon)));
+    expect(res.filter((r) => r.status === 201)).toHaveLength(5);
+    expect(res.filter((r) => r.status === 429)).toHaveLength(4);
+    expect((await admin.client.get('/api/admin/reports')).json.reports).toHaveLength(5);
+  }, 30_000);
+
   it('não revela se o conteúdo denunciado existe', async () => {
     const id = await newDoc();
     const a = await report(new Client(env), { targetRef: id });
@@ -194,10 +200,7 @@ describe('denúncias', () => {
     ).toBe(200);
 
     // passado o prazo: remove
-    await env.db
-      .update(schema.reports)
-      .set({ removalAfter: Date.now() - 1000 })
-      .where(eq(schema.reports.id, rep.id));
+    await env.fs.update(`reports/${rep.id}`, { removalAfter: Date.now() - 1000 });
     const rm = await admin.client.post(`/api/admin/reports/${rep.id}/remove`, {});
     expect(rm.status).toBe(200);
     expect(
@@ -236,10 +239,9 @@ describe('denúncias', () => {
     expect(after.resolution).toBe('removed_urgent');
     const notes = await owner.client.get('/api/me/notifications');
     expect(notes.json.notifications.some((n: any) => n.kind === 'report_removed')).toBe(true);
-    const audit = await env.db
-      .select()
-      .from(schema.auditLogs)
-      .where(eq(schema.auditLogs.action, 'admin.report_removed_urgent'));
+    const audit = await env.fs.query('auditLogs', {
+      where: [{ field: 'action', op: '==', value: 'admin.report_removed_urgent' }],
+    });
     expect(audit).toHaveLength(1);
   });
 
@@ -345,47 +347,60 @@ describe('jobs travados e retenção', () => {
   it('retenção apaga só o que passou do prazo', async () => {
     const DAY = 86_400_000;
     const now = Date.now();
-    await env.db.insert(schema.auditLogs).values([
-      { action: 'velho', createdAt: now - 181 * DAY },
-      { action: 'novo', createdAt: now - 10 * DAY },
-    ]);
-    await env.db.insert(schema.reports).values([
-      {
+    const put = (path: string, data: Record<string, string | number | null>) =>
+      env.fs.set(path, data);
+    await put('auditLogs/velho', { action: 'velho', createdAt: now - 181 * DAY });
+    await put('auditLogs/novo', { action: 'novo', createdAt: now - 10 * DAY });
+    const rep = (ref: string, status: string, extra: Record<string, number | null>) =>
+      put(`reports/${ref}`, {
         targetType: 'other',
-        targetRef: 'a',
-        reason: 'resolvida há muito tempo',
-        status: 'dismissed',
-        resolvedAt: now - 181 * DAY,
-      },
-      {
-        targetType: 'other',
-        targetRef: 'b',
-        reason: 'resolvida recentemente',
-        status: 'dismissed',
-        resolvedAt: now - 5 * DAY,
-      },
-      {
-        targetType: 'other',
-        targetRef: 'c',
-        reason: 'ainda aberta e antiga',
-        status: 'open',
+        targetRef: ref,
+        reason: 'texto da denúncia',
+        status,
         createdAt: now - 400 * DAY,
-      },
-    ]);
+        resolvedAt: null,
+        ...extra,
+      });
+    await rep('a', 'dismissed', { resolvedAt: now - 181 * DAY });
+    await rep('b', 'dismissed', { resolvedAt: now - 5 * DAY });
+    await rep('c', 'open', {});
+    // sessões, contadores e convites (inclui a subcoleção, via consulta em grupo)
+    await put('sessions/expirada', { userId: 'u', expiresAt: now - 1000 });
+    await put('sessions/valida', { userId: 'u', expiresAt: now + DAY });
+    await put('rateLimits/velho', { count: 3, windowStart: now - 2 * DAY });
+    await put('rateLimits/novo', { count: 1, windowStart: now });
+    await put('workspaces/w1/invites/usado', { usedAt: now - 31 * DAY, expiresAt: now + DAY });
+    await put('workspaces/w1/invites/vencido', { usedAt: null, expiresAt: now - 31 * DAY });
+    await put('workspaces/w2/invites/recente', { usedAt: now - DAY, expiresAt: now + DAY });
+    await put('inviteTokens/h1', { workspaceId: 'w1', inviteId: 'usado' });
+    await put('inviteTokens/h2', { workspaceId: 'w2', inviteId: 'recente' });
+
     const res = await admin.client.post('/api/admin/maintenance/retention');
     expect(res.status).toBe(200);
-    expect(res.json.result.auditLogs).toBe(1);
-    expect(res.json.result.reports).toBe(1);
-    const left = await env.db.select().from(schema.reports);
-    expect(left.map((r) => r.targetRef).sort()).toEqual(['b', 'c']);
-    const logs = await env.db
-      .select()
-      .from(schema.auditLogs)
-      .where(eq(schema.auditLogs.action, 'novo'));
-    expect(logs).toHaveLength(1);
+    expect(res.json.result).toMatchObject({
+      auditLogs: 1,
+      reports: 1,
+      sessions: 1,
+      rateLimitCounters: 1,
+      invites: 2,
+    });
+    const ids = async (path: string, group = false) =>
+      (await env.fs.query(path, { group })).map((r) => r.id).sort();
+    expect(await ids('reports')).toEqual(['b', 'c']);
+    expect(await ids('invites', true)).toEqual(['recente']);
+    expect(await ids('inviteTokens')).toEqual(['h2']);
+    expect((await ids('sessions')).includes('valida')).toBe(true);
+    expect((await ids('sessions')).includes('expirada')).toBe(false);
+    expect((await ids('rateLimits')).includes('novo')).toBe(true);
+    expect((await ids('rateLimits')).includes('velho')).toBe(false);
+    const novo = await env.fs.query('auditLogs', {
+      where: [{ field: 'action', op: '==', value: 'novo' }],
+    });
+    expect(novo).toHaveLength(1);
     // idempotente
-    const again = await runRetention(env.db);
+    const again = await runRetention(env.fs, Date.now());
     expect(again.auditLogs).toBe(0);
     expect(again.reports).toBe(0);
+    expect(again.invites).toBe(0);
   });
 });

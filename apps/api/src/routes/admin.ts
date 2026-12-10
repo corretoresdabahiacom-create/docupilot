@@ -8,31 +8,32 @@ import {
   REPORT_GRACE_HOURS,
   reportRemoveSchema,
 } from '@docupilot/shared';
-import { runBatch } from '../db/batch';
 import { queryRows } from '../db/raw';
 import {
-  auditLogs,
   documentMetadata,
   documents,
   documentVersions,
-  featureFlags,
-  notifications,
-  organizations,
-  reports,
   sharedLinks,
-  systemSettings,
   uploads,
-  users,
   workflowDefinitions,
   workflowExecutions,
-  workspaceMembers,
   workspaces,
 } from '../db/schema';
 import { deleteDocumentCascade } from '../documentOps';
 import { AppError, notFound } from '../errors';
-import { auditEntry, parseBody } from '../http';
+import { requireFirestore } from '../firestoreDeps';
+import { parseBody } from '../http';
 import { requireAdmin } from '../middleware/admin';
-import { loadQuotas } from '../quotas';
+import { loadQuotaOverrides, loadQuotas, QUOTA_PREFIX } from '../quotas';
+import {
+  FLAG_DEFAULTS,
+  getReport,
+  loadFlags,
+  notificationWrites,
+  ownerIds,
+  toReport,
+} from '../store/admin';
+import { auditWrite, getUser, userPath } from '../store/identity';
 import { runRetention } from '../retention';
 import type { AppVariables } from '../types';
 
@@ -59,8 +60,9 @@ const DB_NOMINAL_BYTES = 500 * 1024 ** 2;
 
 adminRoutes.get('/overview', async (c) => {
   const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const now = Date.now();
-  const quotas = await loadQuotas(db);
+  const quotas = await loadQuotas(fs);
   const one = async (q: Promise<{ n: unknown }[]>) => num((await q)[0]?.n);
 
   const [
@@ -83,10 +85,10 @@ adminRoutes.get('/overview', async (c) => {
     activeLinks,
     expiredLinks,
   ] = await Promise.all([
-    one(db.select({ n: count() }).from(users).where(eq(users.status, 'active'))),
-    one(db.select({ n: count() }).from(users).where(eq(users.status, 'suspended'))),
-    one(db.select({ n: count() }).from(organizations)),
-    one(db.select({ n: count() }).from(workspaces)),
+    fs.count('users', [{ field: 'status', op: '==', value: 'active' }]),
+    fs.count('users', [{ field: 'status', op: '==', value: 'suspended' }]),
+    fs.count('organizations'),
+    fs.count('workspaces'),
     one(db.select({ n: count() }).from(documents)),
     db.select({ status: documents.status, n: count() }).from(documents).groupBy(documents.status),
     db
@@ -95,8 +97,8 @@ adminRoutes.get('/overview', async (c) => {
         chars: sql<number>`coalesce(sum(${workspaces.textCharsUsed}), 0)`,
       })
       .from(workspaces),
-    one(db.select({ n: count() }).from(reports).where(eq(reports.status, 'open'))),
-    one(db.select({ n: count() }).from(reports).where(eq(reports.status, 'owner_notified'))),
+    fs.count('reports', [{ field: 'status', op: '==', value: 'open' }]),
+    fs.count('reports', [{ field: 'status', op: '==', value: 'owner_notified' }]),
     one(
       db
         .select({ n: count() })
@@ -218,52 +220,49 @@ adminRoutes.get('/overview', async (c) => {
 // ---------- usuários, organizações, workspaces, documentos ----------
 
 adminRoutes.get('/users', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { limit, offset } = page(c);
   const q = c.req.query('q')?.trim().toLowerCase();
-  const rows = await db
-    .select({
-      id: users.id,
-      email: users.email,
-      status: users.status,
-      isPlatformAdmin: users.isPlatformAdmin,
-      createdAt: users.createdAt,
-      workspaces: sql<number>`(select count(*) from workspace_members m where m.user_id = ${users.id})`,
-    })
-    .from(users)
-    .where(
-      q
-        ? sql`lower(${users.email}) like ${`%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`}`
-        : undefined,
-    )
-    .orderBy(desc(users.createdAt))
-    .limit(limit)
-    .offset(offset);
-  return c.json({ users: rows.map((r) => ({ ...r, workspaces: num(r.workspaces) })) });
+  // Firestore não tem busca por trecho: a busca é por PREFIXO do e-mail (já guardado em minúsculas).
+  const rows = await fs.query('users', {
+    ...(q
+      ? {
+          where: [
+            { field: 'email', op: '>=' as const, value: q },
+            { field: 'email', op: '<' as const, value: `${q}\uf8ff` },
+          ],
+          orderBy: [{ field: 'email' }],
+        }
+      : { orderBy: [{ field: 'createdAt', dir: 'desc' as const }] }),
+    limit,
+    offset,
+  });
+  const counts = await Promise.all(rows.map((r) => fs.count(`users/${r.id}/memberships`)));
+  return c.json({
+    users: rows.map((r, i) => ({
+      id: r.id,
+      email: r.data.email as string,
+      status: r.data.status as string,
+      isPlatformAdmin: r.data.isPlatformAdmin === true,
+      createdAt: r.data.createdAt as number,
+      workspaces: counts[i],
+    })),
+  });
 });
 
 adminRoutes.patch('/users/:userId', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const userId = c.req.param('userId');
   const input = await parseBody(c, adminUserStatusSchema);
-  const target = (
-    await db
-      .select({ id: users.id, isPlatformAdmin: users.isPlatformAdmin })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1)
-  )[0];
+  const target = await getUser(fs, userId);
   if (!target) throw notFound();
   if (target.id === me.id || target.isPlatformAdmin) {
     throw new AppError('FORBIDDEN', 403, 'Não é possível suspender administradores da plataforma.');
   }
-  await runBatch(db, [
-    db
-      .update(users)
-      .set({ status: input.status, updatedAt: Date.now() })
-      .where(eq(users.id, userId)),
-    auditEntry(db, {
+  await fs.commit([
+    { op: 'update', path: userPath(userId), data: { status: input.status, updatedAt: Date.now() } },
+    auditWrite({
       userId: me.id,
       action: input.status === 'suspended' ? 'admin.user_suspended' : 'admin.user_reactivated',
       targetType: 'user',
@@ -274,40 +273,67 @@ adminRoutes.patch('/users/:userId', async (c) => {
 });
 
 adminRoutes.get('/organizations', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { limit, offset } = page(c);
-  const rows = await db
-    .select({
-      id: organizations.id,
-      kind: organizations.kind,
-      createdAt: organizations.createdAt,
-      workspaces: sql<number>`(select count(*) from workspaces w where w.organization_id = ${organizations.id})`,
-    })
-    .from(organizations)
-    .orderBy(desc(organizations.createdAt))
-    .limit(limit)
-    .offset(offset);
-  return c.json({ organizations: rows.map((r) => ({ ...r, workspaces: num(r.workspaces) })) });
+  const rows = await fs.query('organizations', {
+    orderBy: [{ field: 'createdAt', dir: 'desc' }],
+    limit,
+    offset,
+  });
+  const counts = await Promise.all(
+    rows.map((r) => fs.count('workspaces', [{ field: 'organizationId', op: '==', value: r.id }])),
+  );
+  return c.json({
+    organizations: rows.map((r, i) => ({
+      id: r.id,
+      kind: r.data.kind as string,
+      createdAt: r.data.createdAt as number,
+      workspaces: counts[i],
+    })),
+  });
 });
 
+/**
+ * Workspaces: a lista e os membros vêm do Firestore; os contadores de documentos/armazenamento
+ * ainda vivem no Postgres até a fatia de documentos migrar (D19), então são sobrepostos aqui.
+ */
 adminRoutes.get('/workspaces', async (c) => {
   const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { limit, offset } = page(c);
-  const rows = await db
-    .select({
-      id: workspaces.id,
-      organizationId: workspaces.organizationId,
-      isPersonal: workspaces.isPersonal,
-      documentCount: workspaces.documentCount,
-      storageBytesUsed: workspaces.storageBytesUsed,
-      createdAt: workspaces.createdAt,
-      members: sql<number>`(select count(*) from workspace_members m where m.workspace_id = ${workspaces.id})`,
-    })
-    .from(workspaces)
-    .orderBy(desc(workspaces.storageBytesUsed))
-    .limit(limit)
-    .offset(offset);
-  return c.json({ workspaces: rows.map((r) => ({ ...r, members: num(r.members) })) });
+  const rows = await fs.query('workspaces', {
+    orderBy: [{ field: 'createdAt', dir: 'desc' }],
+    limit,
+    offset,
+  });
+  const legacy = rows.length
+    ? await db
+        .select({
+          id: workspaces.id,
+          documentCount: workspaces.documentCount,
+          storageBytesUsed: workspaces.storageBytesUsed,
+        })
+        .from(workspaces)
+        .where(
+          inArray(
+            workspaces.id,
+            rows.map((r) => r.id),
+          ),
+        )
+    : [];
+  const byId = new Map(legacy.map((w) => [w.id, w]));
+  const members = await Promise.all(rows.map((r) => fs.count(`workspaces/${r.id}/members`)));
+  return c.json({
+    workspaces: rows.map((r, i) => ({
+      id: r.id,
+      organizationId: r.data.organizationId as string,
+      isPersonal: r.data.isPersonal === true,
+      documentCount: byId.get(r.id)?.documentCount ?? 0,
+      storageBytesUsed: byId.get(r.id)?.storageBytesUsed ?? 0,
+      createdAt: r.data.createdAt as number,
+      members: members[i],
+    })),
+  });
 });
 
 /** Documentos: SOMENTE metadados técnicos (sem nome, sem texto, sem campos). */
@@ -414,31 +440,26 @@ adminRoutes.get('/shares', async (c) => {
 // ---------- denúncias e moderação ----------
 
 adminRoutes.get('/reports', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { limit, offset } = page(c);
   const status = c.req.query('status');
-  const rows = await db
-    .select()
-    .from(reports)
-    .where(status ? eq(reports.status, status) : undefined)
-    .orderBy(desc(reports.createdAt))
-    .limit(limit)
-    .offset(offset);
-  return c.json({ reports: rows, graceHours: REPORT_GRACE_HOURS });
+  const rows = await fs.query('reports', {
+    ...(status ? { where: [{ field: 'status', op: '==' as const, value: status }] } : {}),
+    orderBy: [{ field: 'createdAt', dir: 'desc' }],
+    limit,
+    offset,
+  });
+  return c.json({
+    reports: rows.map((r) => toReport(r.id, r.data)),
+    graceHours: REPORT_GRACE_HOURS,
+  });
 });
 
 async function loadReport(c: {
   get: (k: 'deps') => AppVariables['deps'];
   req: { param: (k: string) => string };
 }) {
-  const r = (
-    await c
-      .get('deps')
-      .db.select()
-      .from(reports)
-      .where(eq(reports.id, c.req.param('reportId')))
-      .limit(1)
-  )[0];
+  const r = await getReport(requireFirestore(c.get('deps')), c.req.param('reportId'));
   if (!r) throw notFound();
   if (r.status === 'dismissed' || r.status === 'removed') {
     throw new AppError('CONFLICT', 409, 'Denúncia já resolvida.');
@@ -446,6 +467,7 @@ async function loadReport(c: {
   return r;
 }
 
+/** O documento ainda vive no Postgres (fatia de documentos não migrada). */
 async function reportedDocument(db: AppVariables['deps']['db'], ref: string) {
   return (
     await db
@@ -456,31 +478,9 @@ async function reportedDocument(db: AppVariables['deps']['db'], ref: string) {
   )[0];
 }
 
-/** Avisa proprietário e administradores do workspace (notificação dentro do app). */
-async function notifyOwners(
-  db: AppVariables['deps']['db'],
-  workspaceId: string,
-  kind: string,
-  data: Record<string, string | number>,
-) {
-  const members = await db
-    .select({ userId: workspaceMembers.userId })
-    .from(workspaceMembers)
-    .where(
-      and(
-        eq(workspaceMembers.workspaceId, workspaceId),
-        inArray(workspaceMembers.role, ['owner', 'admin']),
-      ),
-    );
-  if (members.length === 0) return 0;
-  await db
-    .insert(notifications)
-    .values(members.map((m) => ({ userId: m.userId, kind, body: JSON.stringify(data) })));
-  return members.length;
-}
-
 adminRoutes.post('/reports/:reportId/notify-owner', async (c) => {
   const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const report = await loadReport(c);
   if (report.targetType !== 'document') {
@@ -489,48 +489,64 @@ adminRoutes.post('/reports/:reportId/notify-owner', async (c) => {
   const doc = await reportedDocument(db, report.targetRef);
   if (!doc) throw new AppError('NOT_FOUND', 404, 'O documento denunciado não existe mais.');
   const now = Date.now();
-  const notified = await notifyOwners(db, doc.workspaceId, 'report_notice', {
-    reportId: report.id,
-    documentId: doc.id,
-    reason: report.reason.slice(0, 300),
-    graceHours: REPORT_GRACE_HOURS,
-  });
-  await runBatch(db, [
-    db
-      .update(reports)
-      .set({
+  const owners = await ownerIds(fs, doc.workspaceId);
+  // Aviso, mudança de estado e auditoria saem juntos: ou tudo, ou nada.
+  await fs.commit([
+    ...notificationWrites(
+      owners,
+      'report_notice',
+      {
+        reportId: report.id,
+        documentId: doc.id,
+        reason: report.reason.slice(0, 300),
+        graceHours: REPORT_GRACE_HOURS,
+      },
+      now,
+    ),
+    {
+      op: 'update',
+      path: `reports/${report.id}`,
+      data: {
         status: 'owner_notified',
         ownerNotifiedAt: now,
         removalAfter: now + REPORT_GRACE_HOURS * HOUR,
-      })
-      .where(eq(reports.id, report.id)),
-    auditEntry(db, {
-      userId: me.id,
-      workspaceId: doc.workspaceId,
-      action: 'admin.report_owner_notified',
-      targetType: 'report',
-      targetId: report.id,
-      meta: { notified },
-    }),
+      },
+    },
+    auditWrite(
+      {
+        userId: me.id,
+        workspaceId: doc.workspaceId,
+        action: 'admin.report_owner_notified',
+        targetType: 'report',
+        targetId: report.id,
+        meta: { notified: owners.length },
+      },
+      now,
+    ),
   ]);
-  return c.json({ ok: true, notified, removalAfter: now + REPORT_GRACE_HOURS * HOUR });
+  return c.json({
+    ok: true,
+    notified: owners.length,
+    removalAfter: now + REPORT_GRACE_HOURS * HOUR,
+  });
 });
 
 adminRoutes.post('/reports/:reportId/dismiss', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const report = await loadReport(c);
-  await runBatch(db, [
-    db
-      .update(reports)
-      .set({
+  await fs.commit([
+    {
+      op: 'update',
+      path: `reports/${report.id}`,
+      data: {
         status: 'dismissed',
         resolution: 'dismissed',
         resolvedBy: me.id,
         resolvedAt: Date.now(),
-      })
-      .where(eq(reports.id, report.id)),
-    auditEntry(db, {
+      },
+    },
+    auditWrite({
       userId: me.id,
       action: 'admin.report_dismissed',
       targetType: 'report',
@@ -547,6 +563,7 @@ adminRoutes.post('/reports/:reportId/dismiss', async (c) => {
  */
 adminRoutes.post('/reports/:reportId/remove', async (c) => {
   const { db, storage } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const input = await parseBody(c, reportRemoveSchema);
   const report = await loadReport(c);
@@ -578,37 +595,48 @@ adminRoutes.post('/reports/:reportId/remove', async (c) => {
     action: 'admin.document_removed',
     meta: { reportId: report.id, urgent: input.urgent },
   });
-  await runBatch(db, [
-    db
-      .update(reports)
-      .set({
+  const owners = await ownerIds(fs, doc.workspaceId);
+  await fs.commit([
+    {
+      op: 'update',
+      path: `reports/${report.id}`,
+      data: {
         status: 'removed',
         resolution: input.urgent ? 'removed_urgent' : 'removed',
         resolvedBy: me.id,
         resolvedAt: now,
-      })
-      .where(eq(reports.id, report.id)),
-    auditEntry(db, {
-      userId: me.id,
-      workspaceId: doc.workspaceId,
-      action: input.urgent ? 'admin.report_removed_urgent' : 'admin.report_removed',
-      targetType: 'report',
-      targetId: report.id,
-      meta: input.urgent ? { urgentReason: input.urgentReason ?? '' } : {},
-    }),
+      },
+    },
+    auditWrite(
+      {
+        userId: me.id,
+        workspaceId: doc.workspaceId,
+        action: input.urgent ? 'admin.report_removed_urgent' : 'admin.report_removed',
+        targetType: 'report',
+        targetId: report.id,
+        meta: input.urgent ? { urgentReason: input.urgentReason ?? '' } : {},
+      },
+      now,
+    ),
+    ...notificationWrites(
+      owners,
+      'report_removed',
+      { reportId: report.id, urgent: input.urgent ? 1 : 0 },
+      now,
+    ),
   ]);
-  await notifyOwners(db, doc.workspaceId, 'report_removed', {
-    reportId: report.id,
-    urgent: input.urgent ? 1 : 0,
-  });
   return c.json({ ok: true });
 });
 
 // ---------- feature flags e quotas ----------
 
 adminRoutes.get('/flags', async (c) => {
-  const rows = await c.get('deps').db.select().from(featureFlags).orderBy(asc(featureFlags.key));
-  return c.json({ flags: rows.map((f) => ({ key: f.key, enabled: f.enabled })) });
+  const flags = await loadFlags(requireFirestore(c.get('deps')));
+  return c.json({
+    flags: Object.keys(flags)
+      .sort()
+      .map((key) => ({ key, enabled: flags[key] })),
+  });
 });
 
 /**
@@ -616,11 +644,10 @@ adminRoutes.get('/flags', async (c) => {
  * a flag faria o painel prometer algo que não existe. Desligar é sempre permitido.
  */
 adminRoutes.put('/flags/:key', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const key = c.req.param('key');
   const input = await parseBody(c, adminFlagSchema);
-  const flag = (await db.select().from(featureFlags).where(eq(featureFlags.key, key)).limit(1))[0];
-  if (!flag) throw notFound();
+  if (!(key in FLAG_DEFAULTS)) throw notFound();
   if (input.enabled) {
     throw new AppError(
       'CONFLICT',
@@ -628,12 +655,9 @@ adminRoutes.put('/flags/:key', async (c) => {
       'Recurso não implementado nesta versão: não pode ser ligado.',
     );
   }
-  await runBatch(db, [
-    db
-      .update(featureFlags)
-      .set({ enabled: false, updatedAt: Date.now() })
-      .where(eq(featureFlags.key, key)),
-    auditEntry(db, {
+  await fs.commit([
+    { op: 'set', path: `flags/${key}`, data: { enabled: false, updatedAt: Date.now() } },
+    auditWrite({
       userId: c.get('user').id,
       action: 'admin.flag_disabled',
       targetType: 'flag',
@@ -646,32 +670,27 @@ adminRoutes.put('/flags/:key', async (c) => {
 const QUOTA_NAMES = Object.keys(DEFAULT_QUOTAS);
 
 adminRoutes.get('/quotas', async (c) => {
-  const { db } = c.get('deps');
-  const overrides = (await db.select().from(systemSettings))
-    .filter((r) => r.key.startsWith('quota.'))
-    .map((r) => [r.key.slice('quota.'.length), Number(r.value)] as const);
+  const fs = requireFirestore(c.get('deps'));
+  const overrides = await loadQuotaOverrides(fs);
   return c.json({
     defaults: DEFAULT_QUOTAS,
-    overrides: Object.fromEntries(overrides),
-    effective: await loadQuotas(db),
+    overrides,
+    effective: { ...DEFAULT_QUOTAS, ...overrides },
   });
 });
 
 adminRoutes.put('/quotas/:name', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const name = c.req.param('name');
   if (!QUOTA_NAMES.includes(name)) throw notFound();
   const input = await parseBody(c, adminQuotaSchema);
-  const key = `quota.${name}`;
-  await runBatch(db, [
-    db
-      .insert(systemSettings)
-      .values({ key, value: String(input.value) })
-      .onConflictDoUpdate({
-        target: systemSettings.key,
-        set: { value: String(input.value), updatedAt: Date.now() },
-      }),
-    auditEntry(db, {
+  await fs.commit([
+    {
+      op: 'set',
+      path: `settings/${QUOTA_PREFIX}${name}`,
+      data: { value: input.value, updatedAt: Date.now() },
+    },
+    auditWrite({
       userId: c.get('user').id,
       action: 'admin.quota_set',
       targetType: 'quota',
@@ -683,12 +702,12 @@ adminRoutes.put('/quotas/:name', async (c) => {
 });
 
 adminRoutes.delete('/quotas/:name', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const name = c.req.param('name');
   if (!QUOTA_NAMES.includes(name)) throw notFound();
-  await runBatch(db, [
-    db.delete(systemSettings).where(eq(systemSettings.key, `quota.${name}`)),
-    auditEntry(db, {
+  await fs.commit([
+    { op: 'delete', path: `settings/${QUOTA_PREFIX}${name}` },
+    auditWrite({
       userId: c.get('user').id,
       action: 'admin.quota_reset',
       targetType: 'quota',
@@ -702,11 +721,14 @@ adminRoutes.delete('/quotas/:name', async (c) => {
 
 adminRoutes.post('/maintenance/retention', async (c) => {
   const { db } = c.get('deps');
-  const result = await runRetention(db);
-  await db.insert(auditLogs).values({
-    userId: c.get('user').id,
-    action: 'admin.retention_run',
-    meta: JSON.stringify(result),
-  });
+  const fs = requireFirestore(c.get('deps'));
+  const result = await runRetention(fs, Date.now(), db);
+  await fs.commit([
+    auditWrite({
+      userId: c.get('user').id,
+      action: 'admin.retention_run',
+      meta: result as unknown as Record<string, number>,
+    }),
+  ]);
   return c.json({ result });
 });

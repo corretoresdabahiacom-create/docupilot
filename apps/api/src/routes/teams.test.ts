@@ -5,6 +5,7 @@ import {
   pdfBytes,
   registerUser,
   schema,
+  setSetting,
   syncWorkspaceToLegacy,
   type TestEnv,
 } from '../test/helpers';
@@ -199,18 +200,14 @@ describe('convites por link (E2E)', () => {
   });
 
   it('respeita o limite de membros e de convites pendentes', async () => {
-    await env.db
-      .insert(schema.systemSettings)
-      .values({ key: 'quota.membersPerWorkspace', value: '2' });
+    await setSetting(env, 'quota.membersPerWorkspace', '2');
     await join('viewer', 'm1@example.com');
     const inv = await owner.client.post(`${W()}/invites`, { role: 'viewer' });
     const g = await registerUser(env, 'm2@example.com');
     const full = await g.client.post('/api/invites/accept', { token: inv.json.invite.token });
     expect(full.status).toBe(429);
 
-    await env.db
-      .insert(schema.systemSettings)
-      .values({ key: 'quota.invitesPendingPerWorkspace', value: '1' });
+    await setSetting(env, 'quota.invitesPendingPerWorkspace', '1');
     expect((await owner.client.post(`${W()}/invites`, { role: 'viewer' })).status).toBe(429);
   });
 

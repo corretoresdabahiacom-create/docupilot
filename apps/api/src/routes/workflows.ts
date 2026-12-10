@@ -23,13 +23,15 @@ import { runBatch } from '../db/batch';
 import {
   approvals,
   documents,
-  notifications,
   workflowDefinitions,
   workflowExecutions,
   workflowSteps,
   workspaceMembers,
 } from '../db/schema';
 import { assertFolderAccess } from '../access';
+import type { Firestore } from '../firestore/client';
+import { requireFirestore } from '../firestoreDeps';
+import { notificationWrites } from '../store/admin';
 import { AppError, forbidden, notFound } from '../errors';
 import { auditEntry, parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
@@ -252,15 +254,13 @@ const parseState = (row: { stepLog: string | null }): State | null => {
 };
 
 async function notify(
-  db: Db,
+  fs: Firestore,
   userIds: string[],
   kind: string,
   data: { executionId: string; workflowId: string; workflowName: string },
 ) {
-  if (userIds.length === 0) return;
-  await db
-    .insert(notifications)
-    .values([...new Set(userIds)].map((userId) => ({ userId, kind, body: JSON.stringify(data) })));
+  const writes = notificationWrites(userIds, kind, data);
+  if (writes.length) await fs.commit(writes);
 }
 
 /** Quem pode aprovar: membros com a permissão; em time, nunca quem iniciou a execução. */
@@ -277,6 +277,7 @@ async function approverIds(db: Db, workspaceId: string, starter: string): Promis
 /** Roda o motor a partir de `state.nextIndex` e grava o resultado. */
 async function advance(opts: {
   db: Db;
+  fs: Firestore;
   workspaceId: string;
   executionId: string;
   workflowId: string;
@@ -324,13 +325,13 @@ async function advance(opts: {
   };
   if (out.status === 'awaiting_approval') {
     await notify(
-      db,
+      opts.fs,
       await approverIds(db, opts.workspaceId, state.startedBy),
       'workflow_approval_pending',
       data,
     );
   } else {
-    await notify(db, [state.startedBy], `workflow_${out.status}`, data);
+    await notify(opts.fs, [state.startedBy], `workflow_${out.status}`, data);
   }
   return { status: out.status, state: next };
 }
@@ -396,6 +397,7 @@ workflowRoutes.post(
     ]);
 
     const result = await advance({
+      fs: requireFirestore(c.get('deps')),
       db,
       workspaceId,
       executionId,
@@ -547,7 +549,7 @@ workflowRoutes.post(
         .update(workflowExecutions)
         .set({ status: 'rejected', stepLog: JSON.stringify(next), finishedAt: now })
         .where(eq(workflowExecutions.id, row.id));
-      await notify(db, [state.startedBy], 'workflow_rejected', data);
+      await notify(requireFirestore(c.get('deps')), [state.startedBy], 'workflow_rejected', data);
       const fresh = (
         await db.select().from(workflowExecutions).where(eq(workflowExecutions.id, row.id)).limit(1)
       )[0];
@@ -555,6 +557,7 @@ workflowRoutes.post(
     }
 
     const result = await advance({
+      fs: requireFirestore(c.get('deps')),
       db,
       workspaceId,
       executionId: row.id,

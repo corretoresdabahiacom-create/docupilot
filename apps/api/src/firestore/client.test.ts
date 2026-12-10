@@ -131,6 +131,45 @@ emu('Firestore (emulador)', () => {
     expect((await fs.get(`${col}/tx`))!.saldo).toBe(8);
   }, 30_000);
 
+  it('null, contagem, offset e grupo de coleções', async () => {
+    const base = `${col}n`;
+    await fs.commit([
+      { op: 'set', path: `${base}/a/itens/1`, data: { lido: null, n: 1 } },
+      { op: 'set', path: `${base}/a/itens/2`, data: { lido: 5, n: 2 } },
+      { op: 'set', path: `${base}/b/itens/3`, data: { lido: null, n: 3 } },
+    ]);
+    const nulos = await fs.query(`${base}/a/itens`, {
+      where: [{ field: 'lido', op: '==', value: null }],
+    });
+    expect(nulos.map((r) => r.id)).toEqual(['1']);
+    expect(await fs.count(`${base}/a/itens`)).toBe(2);
+    expect(await fs.count(`${base}/a/itens`, [{ field: 'lido', op: '==', value: null }])).toBe(1);
+    expect(await fs.count(`${base}/a/itens`, [{ field: 'lido', op: '!=', value: null }])).toBe(1);
+    const paged = await fs.query(`${base}/a/itens`, {
+      orderBy: [{ field: 'n' }],
+      offset: 1,
+      limit: 1,
+    });
+    expect(paged.map((r) => r.id)).toEqual(['2']);
+    // grupo: acha os "itens" de qualquer pai e devolve o caminho completo
+    const grupo = await fs.query('itens', {
+      group: true,
+      where: [
+        { field: 'lido', op: '==', value: null },
+        { field: 'n', op: '>=', value: 1 },
+      ],
+    });
+    expect(
+      grupo
+        .map((r) => r.path)
+        .filter((p) => p.startsWith(base))
+        .sort(),
+    ).toEqual([`${base}/a/itens/1`, `${base}/b/itens/3`]);
+    expect(
+      await fs.count('itens', [{ field: 'n', op: '>=', value: 1 }], true),
+    ).toBeGreaterThanOrEqual(3);
+  });
+
   it('rejeita nome de campo inválido (evita injeção de caminho)', async () => {
     await expect(fs.query(col, { where: [{ field: 'a.b', op: '==', value: 1 }] })).rejects.toThrow(
       /inválido/,

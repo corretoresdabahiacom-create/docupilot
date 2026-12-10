@@ -200,8 +200,14 @@ export async function addMember(env: TestEnv, workspaceId: string, userId: strin
   await env.db.insert(schema.workspaceMembers).values({ workspaceId, userId, role });
 }
 
+/** Sobrescreve uma quota (`quota.<nome>`) como o painel admin faz. */
 export async function setSetting(env: TestEnv, key: string, value: string) {
-  await env.db.insert(schema.systemSettings).values({ key, value });
+  await env.fs.set(`settings/${key}`, { value: Number(value), updatedAt: Date.now() });
+}
+
+/** Marca o usuário como administrador da plataforma (em produção: direto no documento). */
+export async function makePlatformAdmin(env: TestEnv, userId: string) {
+  await env.fs.update(`users/${userId}`, { isPlatformAdmin: true });
 }
 
 export const sha = 'a'.repeat(64);

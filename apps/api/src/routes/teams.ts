@@ -157,7 +157,7 @@ teamRoutes.get(
     const fs = requireFirestore(c.get('deps'));
     const { workspaceId, role } = c.get('member');
     const me = c.get('user');
-    const quotas = await loadQuotas(db);
+    const quotas = await loadQuotas(c.get('deps').fs);
     const manager = role === 'owner' || role === 'admin';
     const rows = await fs.query(`workspaces/${workspaceId}/members`, {
       orderBy: [{ field: 'createdAt' }],
@@ -317,14 +317,13 @@ teamRoutes.post(
   requireAuth,
   requireWorkspacePermission('manage_members'),
   async (c) => {
-    const { db } = c.get('deps');
     const fs = requireFirestore(c.get('deps'));
     const { workspaceId, role: actorRole } = c.get('member');
     const me = c.get('user');
     const input = await parseBody(c, inviteCreateSchema);
     if (!canAssignRole(actorRole, input.role)) throw forbidden();
     const ws = await assertCompanyWorkspace(c);
-    const quotas = await loadQuotas(db);
+    const quotas = await loadQuotas(c.get('deps').fs);
     const now = Date.now();
     const open = await fs.query(`workspaces/${workspaceId}/invites`, {
       where: [{ field: 'expiresAt', op: '>', value: now }],
@@ -474,14 +473,13 @@ teamRoutes.get('/invites/:token', async (c) => {
 });
 
 teamRoutes.post('/invites/accept', requireAuth, async (c) => {
-  const { db } = c.get('deps');
   const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const input = await parseBody(c, inviteAcceptSchema);
   const found = await findValidInvite(fs, input.token);
   if (!found) throw notFound();
   const { workspaceId } = found;
-  const quotas = await loadQuotas(db);
+  const quotas = await loadQuotas(c.get('deps').fs);
 
   // Transação: só um aceite vence a corrida pelo mesmo link (uso único) e o limite de membros
   // é conferido junto com a gravação.

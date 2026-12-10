@@ -47,17 +47,20 @@ export default {
   },
   /** Rotina diária de retenção (cron do wrangler.toml): auditoria, sessões, links, denúncias. */
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    if (!env.DATABASE_URL) return;
-    const client = postgres(env.DATABASE_URL, {
-      max: 1,
-      prepare: false,
-      fetch_types: false,
-      idle_timeout: 5,
-    });
+    const fs = buildFirestore(env);
+    if (!fs) return; // sem Firestore configurado não há o que limpar (R4)
+    // Durante a migração, links compartilhados e auditoria antiga ainda estão no Postgres.
+    const client = env.DATABASE_URL
+      ? postgres(env.DATABASE_URL, { max: 1, prepare: false, fetch_types: false, idle_timeout: 5 })
+      : null;
     try {
-      await runRetention(drizzle(client, { schema }) as unknown as AppDeps['db']);
+      await runRetention(
+        fs,
+        Date.now(),
+        client ? (drizzle(client, { schema }) as unknown as AppDeps['db']) : null,
+      );
     } finally {
-      ctx.waitUntil(client.end({ timeout: 2 }));
+      if (client) ctx.waitUntil(client.end({ timeout: 2 }));
     }
   },
 } satisfies ExportedHandler<Env>;

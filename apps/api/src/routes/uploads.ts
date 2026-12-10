@@ -203,7 +203,7 @@ uploadRoutes.post('/:workspaceId/uploads', requireWorkspacePermission('edit'), a
     throw new AppError('STORAGE_NOT_CONFIGURED', 503, 'Armazenamento de arquivos não configurado.');
   }
 
-  const quotas = await loadQuotas(db);
+  const quotas = await loadQuotas(c.get('deps').fs);
   let folderId = input.folderId ?? null;
   if (input.documentId) {
     const doc = (
@@ -348,7 +348,7 @@ uploadRoutes.post(
       return reject('FILE_CONTENT_MISMATCH', 'size_mismatch', 422);
     }
 
-    const quotas = await loadQuotas(db);
+    const quotas = await loadQuotas(c.get('deps').fs);
     const headBytes = await storage.readRange(
       upload.storageKey,
       0,

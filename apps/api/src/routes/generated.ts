@@ -231,7 +231,7 @@ generatedRoutes.post(
     const user = c.get('user');
     const input = await parseBody(c, exportSchema);
     const row = await load(c, workspaceId, c.req.param('id'));
-    const quotas = await loadQuotas(db);
+    const quotas = await loadQuotas(c.get('deps').fs);
     const period = monthPeriod();
     const used =
       (

@@ -1,8 +1,8 @@
 /** Notificações in-app (Fase 6). Sem Web Push nem e-mail (dependem de serviços externos). */
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { notifications } from '../db/schema';
+import type { Write } from '../firestore/client';
+import { requireFirestore } from '../firestoreDeps';
 import { parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
 import type { AppVariables } from '../types';
@@ -18,32 +18,23 @@ function parseJson(text: string): unknown {
 export const notificationRoutes = new Hono<{ Variables: AppVariables }>();
 notificationRoutes.use('*', requireAuth);
 
+/** users/{uid}/notifications/{id} → { kind, body, readAt, createdAt } */
 notificationRoutes.get('/', async (c) => {
-  const { db } = c.get('deps');
-  const userId = c.get('user').id;
+  const fs = requireFirestore(c.get('deps'));
+  const base = `users/${c.get('user').id}/notifications`;
   const [rows, unread] = await Promise.all([
-    db
-      .select()
-      .from(notifications)
-      .where(eq(notifications.userId, userId))
-      .orderBy(desc(notifications.createdAt))
-      .limit(50),
-    db
-      .select({ n: sql<number>`count(*)` })
-      .from(notifications)
-      .where(and(eq(notifications.userId, userId), isNull(notifications.readAt))),
+    fs.query(base, { orderBy: [{ field: 'createdAt', dir: 'desc' }], limit: 50 }),
+    fs.count(base, [{ field: 'readAt', op: '==', value: null }]),
   ]);
   return c.json({
-    notifications: rows.map((r) => {
-      return {
-        id: r.id,
-        kind: r.kind,
-        data: parseJson(r.body),
-        readAt: r.readAt,
-        createdAt: r.createdAt,
-      };
-    }),
-    unread: Number(unread[0]?.n ?? 0),
+    notifications: rows.map((r) => ({
+      id: r.id,
+      kind: r.data.kind as string,
+      data: parseJson(r.data.body as string),
+      readAt: (r.data.readAt as number | null) ?? null,
+      createdAt: r.data.createdAt as number,
+    })),
+    unread,
   });
 });
 
@@ -51,16 +42,23 @@ const readSchema = z.strictObject({ ids: z.array(z.string().max(64)).max(100).op
 
 /** Marca como lidas as indicadas (ou todas, se `ids` não vier). Só as do próprio usuário. */
 notificationRoutes.post('/read', async (c) => {
-  const { db } = c.get('deps');
-  const userId = c.get('user').id;
+  const fs = requireFirestore(c.get('deps'));
+  const base = `users/${c.get('user').id}/notifications`;
   const { ids } = await parseBody(c, readSchema);
-  const mine = ids
-    ? and(
-        eq(notifications.userId, userId),
-        inArray(notifications.id, ids),
-        isNull(notifications.readAt),
-      )
-    : and(eq(notifications.userId, userId), isNull(notifications.readAt));
-  await db.update(notifications).set({ readAt: Date.now() }).where(mine);
+  const now = Date.now();
+  // O caminho já contém o id do usuário: ids de outras pessoas simplesmente não existem aqui.
+  const pending = ids
+    ? (await Promise.all(ids.map(async (id) => ({ id, doc: await fs.get(`${base}/${id}`) }))))
+        .filter((r) => r.doc && r.doc.readAt === null)
+        .map((r) => r.id)
+    : (
+        await fs.query(base, { where: [{ field: 'readAt', op: '==', value: null }], limit: 500 })
+      ).map((r) => r.id);
+  const writes: Write[] = pending.map((id) => ({
+    op: 'update',
+    path: `${base}/${id}`,
+    data: { readAt: now },
+  }));
+  if (writes.length) await fs.commit(writes);
   return c.json({ ok: true });
 });

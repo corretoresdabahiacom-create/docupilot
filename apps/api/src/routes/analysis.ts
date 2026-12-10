@@ -89,7 +89,7 @@ analysisRoutes.post(
     }
     const versionId = doc.currentVersionId;
 
-    const quotas = await loadQuotas(db);
+    const quotas = await loadQuotas(c.get('deps').fs);
     const used = (
       await db
         .select({ amount: usageRecords.amount })
