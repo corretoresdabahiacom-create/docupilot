@@ -1,11 +1,10 @@
 /**
  * Documentos criados no editor (Fase 6, D15). O conteúdo é Tiptap JSON gravado em
- * `generated_documents.content` e SEMPRE revalidado aqui (o navegador não é confiável).
+ * `workspaces/{ws}/generated/{id}.content` (string) e SEMPRE revalidado aqui (o navegador não é confiável).
  * Edição concorrente: PUT exige a `version` lida; se mudou, 409 e nada é sobrescrito.
  * As exportações (PDF/DOCX/HTML/MD/TXT) são geradas no navegador; este módulo só autoriza,
  * conta a cota mensal e audita.
  */
-import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -19,13 +18,15 @@ import {
   validateDoc,
   type DocRoot,
 } from '@docupilot/shared';
-import { runBatch } from '../db/batch';
-import { generatedDocuments, usageRecords } from '../db/schema';
 import { AppError, notFound } from '../errors';
-import { auditEntry, parseBody } from '../http';
+import type { Firestore } from '../firestore/client';
+import { requireFirestore } from '../firestoreDeps';
+import { parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
 import { requireWorkspacePermission } from '../middleware/workspace';
 import { loadQuotas } from '../quotas';
+import { usageAmount, usageIncrement } from '../store/documents';
+import { auditWrite } from '../store/identity';
 import type { AppVariables } from '../types';
 
 export const MAX_GENERATED_PER_WORKSPACE = 200;
@@ -47,7 +48,7 @@ const updateSchema = z.strictObject({
 });
 const exportSchema = z.strictObject({ format: z.enum(DOC_EXPORT_FORMATS) });
 
-const monthPeriod = () => new Date().toISOString().slice(0, 7);
+const genPath = (ws: string) => `workspaces/${ws}/generated`;
 
 function cleanContent(raw: unknown): DocRoot {
   const r = validateDoc(raw);
@@ -56,24 +57,25 @@ function cleanContent(raw: unknown): DocRoot {
 }
 
 generatedRoutes.get('/:workspaceId/generated', requireWorkspacePermission('read'), async (c) => {
+  const fs = requireFirestore(c.get('deps'));
   const { workspaceId } = c.get('member');
-  const rows = await c
-    .get('deps')
-    .db.select({
-      id: generatedDocuments.id,
-      title: generatedDocuments.title,
-      version: generatedDocuments.version,
-      updatedAt: generatedDocuments.updatedAt,
-    })
-    .from(generatedDocuments)
-    .where(eq(generatedDocuments.workspaceId, workspaceId))
-    .orderBy(desc(generatedDocuments.updatedAt))
-    .limit(MAX_GENERATED_PER_WORKSPACE);
-  return c.json({ documents: rows, max: MAX_GENERATED_PER_WORKSPACE });
+  const rows = await fs.query(genPath(workspaceId), {
+    orderBy: [{ field: 'updatedAt', dir: 'desc' }],
+    limit: MAX_GENERATED_PER_WORKSPACE,
+  });
+  return c.json({
+    documents: rows.map((r) => ({
+      id: r.id,
+      title: r.data.title as string,
+      version: r.data.version as number,
+      updatedAt: r.data.updatedAt as number,
+    })),
+    max: MAX_GENERATED_PER_WORKSPACE,
+  });
 });
 
 generatedRoutes.post('/:workspaceId/generated', requireWorkspacePermission('edit'), async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { workspaceId } = c.get('member');
   const user = c.get('user');
   const input = await parseBody(c, createSchema);
@@ -87,11 +89,7 @@ generatedRoutes.post('/:workspaceId/generated', requireWorkspacePermission('edit
     doc = input.content === undefined ? emptyDoc() : cleanContent(input.content);
   }
 
-  const total = await db
-    .select({ n: count() })
-    .from(generatedDocuments)
-    .where(eq(generatedDocuments.workspaceId, workspaceId));
-  if ((total[0]?.n ?? 0) >= MAX_GENERATED_PER_WORKSPACE) {
+  if ((await fs.count(genPath(workspaceId))) >= MAX_GENERATED_PER_WORKSPACE) {
     throw new AppError(
       'QUOTA_EXCEEDED',
       429,
@@ -99,49 +97,54 @@ generatedRoutes.post('/:workspaceId/generated', requireWorkspacePermission('edit
     );
   }
   const id = crypto.randomUUID();
-  await runBatch(db, [
-    db.insert(generatedDocuments).values({
-      id,
-      workspaceId,
-      title: input.title,
-      content: JSON.stringify(doc),
-      createdBy: user.id,
-    }),
-    auditEntry(db, {
-      userId: user.id,
-      workspaceId,
-      action: 'generated.created',
-      targetType: 'generated_document',
-      targetId: id,
-      meta: input.template ? { template: input.template } : {},
-    }),
+  const now = Date.now();
+  await fs.commit([
+    {
+      op: 'create',
+      path: `${genPath(workspaceId)}/${id}`,
+      data: {
+        title: input.title,
+        content: JSON.stringify(doc),
+        version: 1,
+        createdBy: user.id,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    auditWrite(
+      {
+        userId: user.id,
+        workspaceId,
+        action: 'generated.created',
+        targetType: 'generated_document',
+        targetId: id,
+        meta: input.template ? { template: input.template } : {},
+      },
+      now,
+    ),
   ]);
   return c.json({ id, version: 1, placeholders: findPlaceholders(doc) }, 201);
 });
 
-async function load(
-  c: { get: (k: 'deps') => { db: import('../types').Db } },
-  workspaceId: string,
-  id: string,
-) {
-  const row = (
-    await c
-      .get('deps')
-      .db.select()
-      .from(generatedDocuments)
-      .where(and(eq(generatedDocuments.id, id), eq(generatedDocuments.workspaceId, workspaceId)))
-      .limit(1)
-  )[0];
+async function load(fs: Firestore, workspaceId: string, id: string) {
+  const row = await fs.get(`${genPath(workspaceId)}/${id}`);
   if (!row) throw notFound();
-  return row;
+  return {
+    id,
+    title: row.title as string,
+    content: row.content as string,
+    version: row.version as number,
+    updatedAt: row.updatedAt as number,
+  };
 }
 
 generatedRoutes.get(
   '/:workspaceId/generated/:id',
   requireWorkspacePermission('read'),
   async (c) => {
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
-    const row = await load(c, workspaceId, c.req.param('id'));
+    const row = await load(fs, workspaceId, c.req.param('id'));
     const parsed = parseDoc(row.content);
     if (!parsed.ok) throw new AppError('INTERNAL', 500, 'Documento armazenado ilegível.');
     return c.json({
@@ -159,44 +162,46 @@ generatedRoutes.put(
   '/:workspaceId/generated/:id',
   requireWorkspacePermission('edit'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const user = c.get('user');
-    const row = await load(c, workspaceId, c.req.param('id'));
+    const row = await load(fs, workspaceId, c.req.param('id'));
     const input = await parseBody(c, updateSchema);
     const doc = cleanContent(input.content);
-    // A condição de versão no próprio UPDATE evita sobrescrever uma edição mais nova.
-    const updated = await db
-      .update(generatedDocuments)
-      .set({
-        title: input.title,
-        content: JSON.stringify(doc),
-        version: sql`${generatedDocuments.version} + 1`,
-        updatedAt: Date.now(),
-      })
-      .where(
-        and(
-          eq(generatedDocuments.id, row.id),
-          eq(generatedDocuments.workspaceId, workspaceId),
-          eq(generatedDocuments.version, input.version),
+    const path = `${genPath(workspaceId)}/${row.id}`;
+    // A versão é relida e conferida na mesma transação: edição concorrente nunca é sobrescrita.
+    const newVersion = await fs.transaction(async (tx) => {
+      const cur = await tx.get(path);
+      if (!cur || cur.version !== input.version) return null;
+      const next = input.version + 1;
+      const now = Date.now();
+      tx.write({
+        op: 'update',
+        path,
+        data: { title: input.title, content: JSON.stringify(doc), version: next, updatedAt: now },
+      });
+      tx.write(
+        auditWrite(
+          {
+            userId: user.id,
+            workspaceId,
+            action: 'generated.updated',
+            targetType: 'generated_document',
+            targetId: row.id,
+          },
+          now,
         ),
-      )
-      .returning({ version: generatedDocuments.version });
-    if (updated.length === 0) {
+      );
+      return next;
+    });
+    if (newVersion === null) {
       throw new AppError(
         'CONFLICT',
         409,
         'O documento foi alterado por outra pessoa. Recarregue antes de salvar.',
       );
     }
-    await auditEntry(db, {
-      userId: user.id,
-      workspaceId,
-      action: 'generated.updated',
-      targetType: 'generated_document',
-      targetId: row.id,
-    });
-    return c.json({ id: row.id, version: updated[0]?.version ?? input.version + 1 });
+    return c.json({ id: row.id, version: newVersion });
   },
 );
 
@@ -204,12 +209,12 @@ generatedRoutes.delete(
   '/:workspaceId/generated/:id',
   requireWorkspacePermission('delete'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
-    const row = await load(c, workspaceId, c.req.param('id'));
-    await runBatch(db, [
-      db.delete(generatedDocuments).where(eq(generatedDocuments.id, row.id)),
-      auditEntry(db, {
+    const row = await load(fs, workspaceId, c.req.param('id'));
+    await fs.commit([
+      { op: 'delete', path: `${genPath(workspaceId)}/${row.id}` },
+      auditWrite({
         userId: c.get('user').id,
         workspaceId,
         action: 'generated.deleted',
@@ -226,41 +231,21 @@ generatedRoutes.post(
   '/:workspaceId/generated/:id/exports',
   requireWorkspacePermission('export'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const user = c.get('user');
     const input = await parseBody(c, exportSchema);
-    const row = await load(c, workspaceId, c.req.param('id'));
-    const quotas = await loadQuotas(c.get('deps').fs);
-    const period = monthPeriod();
-    const used =
-      (
-        await db
-          .select({ amount: usageRecords.amount })
-          .from(usageRecords)
-          .where(
-            and(
-              eq(usageRecords.workspaceId, workspaceId),
-              eq(usageRecords.metric, 'exports'),
-              eq(usageRecords.period, period),
-            ),
-          )
-          .limit(1)
-      )[0]?.amount ?? 0;
+    const row = await load(fs, workspaceId, c.req.param('id'));
+    const quotas = await loadQuotas(fs);
+    const used = await usageAmount(fs, workspaceId, 'exports');
     if (used >= quotas.exportsPerMonth) {
       throw new AppError('QUOTA_EXCEEDED', 429, 'Limite mensal de exportações atingido.', {
         limit: quotas.exportsPerMonth,
       });
     }
-    await runBatch(db, [
-      db
-        .insert(usageRecords)
-        .values({ workspaceId, metric: 'exports', period, amount: 1 })
-        .onConflictDoUpdate({
-          target: [usageRecords.workspaceId, usageRecords.metric, usageRecords.period],
-          set: { amount: sql`${usageRecords.amount} + 1` },
-        }),
-      auditEntry(db, {
+    await fs.commit([
+      usageIncrement(workspaceId, 'exports'),
+      auditWrite({
         userId: user.id,
         workspaceId,
         action: 'generated.exported',

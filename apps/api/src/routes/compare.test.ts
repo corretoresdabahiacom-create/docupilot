@@ -11,14 +11,7 @@ import {
   type ComparisonResult,
   type PageText,
 } from '@docupilot/shared';
-import {
-  addMember,
-  createTestEnv,
-  pdfBytes,
-  registerUser,
-  schema,
-  type TestEnv,
-} from '../test/helpers';
+import { addMember, createTestEnv, pdfBytes, registerUser, type TestEnv } from '../test/helpers';
 
 let env: TestEnv;
 let owner: Awaited<ReturnType<typeof registerUser>>;
@@ -224,17 +217,20 @@ describe('comparação entre documentos e isolamento', () => {
     const b = await upload();
     await extract(a, V1);
     await extract(b, V2);
-    const before = {
-      fields: (await env.db.select().from(schema.extractedFields)).length,
-      tasks: (await env.db.select().from(schema.documentTasks)).length,
-      comparisons: (await env.db.select().from(schema.documentComparisons)).length,
-    };
+    // Nada novo em nenhuma coleção do workspace (campos/inconsistências ficam sob o documento).
+    const snapshot = async () => ({
+      fields: await env.fs.count(
+        `workspaces/${owner.workspaceId}/documents/${a.documentId}/fields`,
+      ),
+      findings: await env.fs.count(
+        `workspaces/${owner.workspaceId}/documents/${a.documentId}/findings`,
+      ),
+      audit: await env.fs.count('auditLogs'),
+      generated: await env.fs.count(`workspaces/${owner.workspaceId}/generated`),
+    });
+    const before = await snapshot();
     compare(await fetchPages(a), await fetchPages(b));
-    const after = {
-      fields: (await env.db.select().from(schema.extractedFields)).length,
-      tasks: (await env.db.select().from(schema.documentTasks)).length,
-      comparisons: (await env.db.select().from(schema.documentComparisons)).length,
-    };
+    const after = await snapshot();
     expect(after).toEqual(before);
   });
 });

@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { MAX_STEPS } from '@docupilot/shared';
-import { addMember, createTestEnv, eq, registerUser, schema, type TestEnv } from '../test/helpers';
+import {
+  addMember,
+  auditActions,
+  createTestEnv,
+  registerUser,
+  type TestEnv,
+} from '../test/helpers';
 
 let env: TestEnv;
 let owner: Awaited<ReturnType<typeof registerUser>>;
@@ -20,37 +26,42 @@ async function seedDoc(
 ) {
   const id = crypto.randomUUID();
   const versionId = crypto.randomUUID();
-  await env.db.insert(schema.documents).values({
-    id,
-    workspaceId,
+  const runId = crypto.randomUUID();
+  const now = Date.now();
+  await env.fs.set(`workspaces/${workspaceId}/documents/${id}`, {
+    docId: id,
+    folderId: null,
     name: 'doc.pdf',
     mime: 'application/pdf',
     status: 'extracted',
     currentVersionId: versionId,
     createdBy: userId,
+    createdAt: now,
+    updatedAt: now,
+    sizeBytes: 1,
+    sha256: null,
+    simhash: null,
+    versionCount: 1,
+    lastVersionNumber: 1,
+    metadata: null,
+    analysis:
+      opts.analysed === false
+        ? null
+        : { versionId: opts.stale ? 'outra-versao' : versionId, runId },
   });
-  if (opts.analysed !== false) {
-    await env.db.insert(schema.documentTasks).values({
-      documentId: id,
-      workspaceId,
-      kind: 'analysis',
-      status: 'done',
-      payload: JSON.stringify({ versionId: opts.stale ? 'outra-versao' : versionId }),
-    });
-  }
   for (let i = 0; i < (opts.inconsistencies ?? 0); i++) {
-    await env.db.insert(schema.documentTasks).values({
-      documentId: id,
-      workspaceId,
-      kind: 'inconsistency',
-      status: 'open',
-      payload: '{}',
+    await env.fs.set(`workspaces/${workspaceId}/documents/${id}/findings/${runId}__${i}`, {
+      runId,
+      ruleId: 'x',
+      category: 'x',
+      evidence: [],
+      detail: {},
+      reportedBy: 'server',
     });
   }
-  for (const f of fields) {
-    await env.db.insert(schema.extractedFields).values({
-      documentId: id,
-      workspaceId,
+  for (const [i, f] of fields.entries()) {
+    await env.fs.set(`workspaces/${workspaceId}/documents/${id}/fields/${runId}__${i}`, {
+      runId,
       fieldType: f.fieldType,
       rawValue: f.value,
       normalizedValue: f.value,
@@ -58,6 +69,8 @@ async function seedDoc(
       patternId: 'test',
       confidence: 1,
       sourceKind: 'deterministic',
+      sources: [],
+      createdAt: now,
     });
   }
   return id;
@@ -164,6 +177,22 @@ describe('definição', () => {
 });
 
 describe('execução com aprovação (E2E, workspace pessoal)', () => {
+  it('decisões simultâneas: só uma é aplicada (a outra é 409) e há uma única aprovação', async () => {
+    const id = await wfId();
+    const doc = await seedDoc(owner.workspaceId, owner.userId, [
+      { fieldType: 'cnpj', value: '11.222.333/0001-81' },
+    ]);
+    const eid = (await run(id, { primaryDocumentId: doc })).json.id as string;
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => decide(eid, { decision: 'approved', confirm: true })),
+    );
+    const codes = results.map((r) => r.status).sort();
+    expect(codes.filter((c) => c === 200)).toHaveLength(1);
+    expect(codes.filter((c) => c === 409)).toHaveLength(3);
+    expect(await env.fs.query(`workspaces/${owner.workspaceId}/approvals`)).toHaveLength(1);
+    expect(await env.fs.query(`workspaces/${owner.workspaceId}/generated`)).toHaveLength(1);
+  });
+
   it('pausa na aprovação, exige confirmação, aprova e conclui; tudo registrado', async () => {
     const id = await wfId();
     const doc = await seedDoc(owner.workspaceId, owner.userId, [
@@ -198,29 +227,25 @@ describe('execução com aprovação (E2E, workspace pessoal)', () => {
     expect(ok.json.log.at(-1).kind).toBe('output');
 
     // Documento gerado de verdade, a partir do campo extraído (não inventado).
-    const gen = await env.db.select().from(schema.generatedDocuments);
+    const gen = await env.fs.query(`workspaces/${owner.workspaceId}/generated`);
     expect(gen).toHaveLength(1);
-    expect(gen[0]?.content).toContain('11.222.333/0001-81');
+    expect(gen[0]?.data.content).toContain('11.222.333/0001-81');
 
-    const appr = await env.db.select().from(schema.approvals);
+    const appr = await env.fs.query(`workspaces/${owner.workspaceId}/approvals`);
     expect(appr).toHaveLength(1);
-    expect(appr[0]).toMatchObject({
+    expect(appr[0]?.data).toMatchObject({
       subjectType: 'workflow_execution',
       subjectId: eid,
       decision: 'approved',
       decidedBy: owner.userId,
     });
-    const actions = (await env.db.select().from(schema.auditLogs)).map((a) => a.action);
-    expect(actions).toEqual(expect.arrayContaining(['workflow.started', 'workflow.approved']));
+    expect(await auditActions(env)).toEqual(
+      expect.arrayContaining(['workflow.started', 'workflow.approved']),
+    );
 
     // Estado final não guarda dados extraídos.
-    const row = (
-      await env.db
-        .select()
-        .from(schema.workflowExecutions)
-        .where(eq(schema.workflowExecutions.id, eid))
-    )[0];
-    expect(JSON.parse(row!.stepLog!).ctx).toBeNull();
+    const row = (await env.fs.get(`workspaces/${owner.workspaceId}/workflowExecutions/${eid}`))!;
+    expect(JSON.parse(row.stepLog as string).ctx).toBeNull();
 
     // Decidir de novo é 409.
     expect((await decide(eid, { decision: 'approved', confirm: true })).status).toBe(409);
@@ -302,7 +327,7 @@ describe('falhas honestas', () => {
       expect(r.json.status).toBe('failed');
       expect(r.json.log[0].error).toMatch(/análise/);
     }
-    expect(await env.db.select().from(schema.generatedDocuments)).toHaveLength(0);
+    expect(await env.fs.query(`workspaces/${owner.workspaceId}/generated`)).toHaveLength(0);
   });
 
   it('campo obrigatório ausente reprova a validação e não repete (sem retry)', async () => {
@@ -339,8 +364,8 @@ describe('falhas honestas', () => {
       placeholder: 'declarante',
       reason: 'ambiguous',
     });
-    const stored = (await env.db.select().from(schema.generatedDocuments))[0]!;
-    expect(stored.content).toContain('{{declarante}}');
+    const stored = (await env.fs.query(`workspaces/${owner.workspaceId}/generated`))[0]!;
+    expect(stored.data.content).toContain('{{declarante}}');
   });
 
   it('tempo total esgotado encerra como timed_out', async () => {
@@ -366,7 +391,12 @@ describe('entradas e isolamento', () => {
       { fieldType: 'cnpj', value: '1' },
     ]);
     expect((await run(id, { primaryDocumentId: foreign })).status).toBe(404);
-    expect(await env.db.select().from(schema.workflowExecutions)).toHaveLength(0);
+    expect(await env.fs.query(`workspaces/${owner.workspaceId}/workflowExecutions`)).toHaveLength(
+      0,
+    );
+    expect(await env.fs.query(`workspaces/${other.workspaceId}/workflowExecutions`)).toHaveLength(
+      0,
+    );
   });
 
   it('execução de outro workspace não é acessível', async () => {

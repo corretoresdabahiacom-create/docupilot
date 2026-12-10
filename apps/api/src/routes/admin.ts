@@ -1,4 +1,3 @@
-import { and, asc, count, desc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   adminFlagSchema,
@@ -8,17 +7,6 @@ import {
   REPORT_GRACE_HOURS,
   reportRemoveSchema,
 } from '@docupilot/shared';
-import { queryRows } from '../db/raw';
-import {
-  documentMetadata,
-  documents,
-  documentVersions,
-  sharedLinks,
-  uploads,
-  workflowDefinitions,
-  workflowExecutions,
-  workspaces,
-} from '../db/schema';
 import { deleteDocumentCascade } from '../documentOps';
 import { AppError, notFound } from '../errors';
 import { requireFirestore } from '../firestoreDeps';
@@ -53,17 +41,21 @@ const page = (c: { req: { query: (k: string) => string | undefined } }) => ({
   offset: Math.max(Number(c.req.query('offset')) || 0, 0),
 });
 
-/** Limites de referência do plano gratuito do Supabase: NÃO verificados (ver docs). */
-const DB_NOMINAL_BYTES = 500 * 1024 ** 2;
+/** Referência do plano gratuito (Spark) do Firestore: NÃO verificada (ver docs). */
+const DB_NOMINAL_BYTES = 1024 ** 3;
+
+/** `workspaces/{ws}/...` → ws (consultas em grupo devolvem só o caminho completo). */
+const wsOf = (path: string) => path.split('/')[1] ?? '';
+const DOC_STATUSES = ['needs_text', 'extracted', 'extraction_failed'] as const;
 
 // ---------- visão geral ----------
 
 adminRoutes.get('/overview', async (c) => {
-  const { db } = c.get('deps');
   const fs = requireFirestore(c.get('deps'));
   const now = Date.now();
   const quotas = await loadQuotas(fs);
-  const one = async (q: Promise<{ n: unknown }[]>) => num((await q)[0]?.n);
+  const grp = (coll: string, where: NonNullable<Parameters<typeof fs.count>[1]>) =>
+    fs.count(coll, where, true);
 
   const [
     activeUsers,
@@ -71,8 +63,9 @@ adminRoutes.get('/overview', async (c) => {
     orgs,
     wss,
     docs,
-    docStatus,
-    storage,
+    statusCounts,
+    storageBytes,
+    textChars,
     openReports,
     notifiedReports,
     stuckExecutions,
@@ -82,94 +75,50 @@ adminRoutes.get('/overview', async (c) => {
     failedExecutions,
     failedExtractions,
     rejectedUploads,
-    activeLinks,
-    expiredLinks,
   ] = await Promise.all([
     fs.count('users', [{ field: 'status', op: '==', value: 'active' }]),
     fs.count('users', [{ field: 'status', op: '==', value: 'suspended' }]),
     fs.count('organizations'),
     fs.count('workspaces'),
-    one(db.select({ n: count() }).from(documents)),
-    db.select({ status: documents.status, n: count() }).from(documents).groupBy(documents.status),
-    db
-      .select({
-        bytes: sql<number>`coalesce(sum(${workspaces.storageBytesUsed}), 0)`,
-        chars: sql<number>`coalesce(sum(${workspaces.textCharsUsed}), 0)`,
-      })
-      .from(workspaces),
+    fs.count('documents', undefined, true),
+    Promise.all(
+      DOC_STATUSES.map((st) => grp('documents', [{ field: 'status', op: '==', value: st }])),
+    ),
+    fs.sum('workspaces', 'storageBytesUsed'),
+    fs.sum('workspaces', 'textCharsUsed'),
     fs.count('reports', [{ field: 'status', op: '==', value: 'open' }]),
     fs.count('reports', [{ field: 'status', op: '==', value: 'owner_notified' }]),
-    one(
-      db
-        .select({ n: count() })
-        .from(workflowExecutions)
-        .where(
-          and(
-            eq(workflowExecutions.status, 'running'),
-            lt(workflowExecutions.startedAt, now - 15 * 60_000),
-          ),
-        ),
-    ),
-    one(
-      db
-        .select({ n: count() })
-        .from(workflowExecutions)
-        .where(
-          and(
-            eq(workflowExecutions.status, 'awaiting_approval'),
-            lt(workflowExecutions.startedAt, now - 7 * DAY),
-          ),
-        ),
-    ),
-    one(
-      db
-        .select({ n: count() })
-        .from(documents)
-        .where(and(eq(documents.status, 'needs_text'), lt(documents.createdAt, now - DAY))),
-    ),
-    one(
-      db
-        .select({ n: count() })
-        .from(uploads)
-        .where(and(eq(uploads.status, 'pending'), lt(uploads.createdAt, now - HOUR))),
-    ),
-    one(
-      db
-        .select({ n: count() })
-        .from(workflowExecutions)
-        .where(
-          and(
-            eq(workflowExecutions.status, 'failed'),
-            gt(workflowExecutions.startedAt, now - 7 * DAY),
-          ),
-        ),
-    ),
-    one(db.select({ n: count() }).from(documents).where(eq(documents.status, 'extraction_failed'))),
-    one(
-      db
-        .select({ n: count() })
-        .from(uploads)
-        .where(and(eq(uploads.status, 'rejected'), gt(uploads.createdAt, now - 7 * DAY))),
-    ),
-    one(
-      db
-        .select({ n: count() })
-        .from(sharedLinks)
-        .where(and(isNull(sharedLinks.revokedAt), gt(sharedLinks.expiresAt, now))),
-    ),
-    one(db.select({ n: count() }).from(sharedLinks).where(lt(sharedLinks.expiresAt, now))),
+    grp('workflowExecutions', [
+      { field: 'status', op: '==', value: 'running' },
+      { field: 'startedAt', op: '<', value: now - 15 * 60_000 },
+    ]),
+    grp('workflowExecutions', [
+      { field: 'status', op: '==', value: 'awaiting_approval' },
+      { field: 'startedAt', op: '<', value: now - 7 * DAY },
+    ]),
+    grp('documents', [
+      { field: 'status', op: '==', value: 'needs_text' },
+      { field: 'createdAt', op: '<', value: now - DAY },
+    ]),
+    grp('uploads', [
+      { field: 'status', op: '==', value: 'pending' },
+      { field: 'createdAt', op: '<', value: now - HOUR },
+    ]),
+    grp('workflowExecutions', [
+      { field: 'status', op: '==', value: 'failed' },
+      { field: 'startedAt', op: '>', value: now - 7 * DAY },
+    ]),
+    grp('documents', [{ field: 'status', op: '==', value: 'extraction_failed' }]),
+    grp('uploads', [
+      { field: 'status', op: '==', value: 'rejected' },
+      { field: 'createdAt', op: '>', value: now - 7 * DAY },
+    ]),
   ]);
-
-  let dbBytes: number | null;
-  try {
-    const r = await queryRows<{ size: string | number }>(
-      db,
-      sql`select pg_database_size(current_database()) as size`,
-    );
-    dbBytes = r[0] ? Number(r[0].size) : null;
-  } catch {
-    dbBytes = null;
-  }
+  const dbBytes: number | null = null; // o Firestore não expõe o tamanho do banco pela API
+  const storage = [{ bytes: storageBytes, chars: textChars }];
+  const docStatus = DOC_STATUSES.map((status, i) => ({ status, n: statusCounts[i] }));
+  const activeLinks = 0;
+  const expiredLinks = 0;
 
   return c.json({
     generatedAt: now,
@@ -187,12 +136,12 @@ adminRoutes.get('/overview', async (c) => {
       textChars: num(storage[0]?.chars),
       database: {
         bytes: dbBytes,
-        // Referência NÃO verificada; confira o limite atual no painel do Supabase.
+        // O Firestore não informa o tamanho; referência NÃO verificada (confira no console Firebase).
         nominalLimitBytes: DB_NOMINAL_BYTES,
         nominalVerified: false,
       },
-      // O app não mede o consumo de Workers (requisições/CPU) nem de R2/Supabase Storage na
-      // fonte: confira nos painéis da Cloudflare e do Supabase. Nada é inventado aqui.
+      // O app não mede o consumo de Workers (requisições/CPU), de leituras/escritas do Firestore nem
+      // de R2/Supabase Storage na fonte: confira nos painéis da Cloudflare, do Firebase e do Supabase. Nada é inventado aqui.
       workers: { measured: false },
       objectStorage: { measured: false, appTrackedBytes: num(storage[0]?.bytes) },
     },
@@ -293,12 +242,8 @@ adminRoutes.get('/organizations', async (c) => {
   });
 });
 
-/**
- * Workspaces: a lista e os membros vêm do Firestore; os contadores de documentos/armazenamento
- * ainda vivem no Postgres até a fatia de documentos migrar (D19), então são sobrepostos aqui.
- */
+/** Workspaces: lista, membros e contadores (incrementos atômicos no próprio documento). */
 adminRoutes.get('/workspaces', async (c) => {
-  const { db } = c.get('deps');
   const fs = requireFirestore(c.get('deps'));
   const { limit, offset } = page(c);
   const rows = await fs.query('workspaces', {
@@ -306,30 +251,14 @@ adminRoutes.get('/workspaces', async (c) => {
     limit,
     offset,
   });
-  const legacy = rows.length
-    ? await db
-        .select({
-          id: workspaces.id,
-          documentCount: workspaces.documentCount,
-          storageBytesUsed: workspaces.storageBytesUsed,
-        })
-        .from(workspaces)
-        .where(
-          inArray(
-            workspaces.id,
-            rows.map((r) => r.id),
-          ),
-        )
-    : [];
-  const byId = new Map(legacy.map((w) => [w.id, w]));
   const members = await Promise.all(rows.map((r) => fs.count(`workspaces/${r.id}/members`)));
   return c.json({
     workspaces: rows.map((r, i) => ({
       id: r.id,
       organizationId: r.data.organizationId as string,
       isPersonal: r.data.isPersonal === true,
-      documentCount: byId.get(r.id)?.documentCount ?? 0,
-      storageBytesUsed: byId.get(r.id)?.storageBytesUsed ?? 0,
+      documentCount: (r.data.documentCount as number | undefined) ?? 0,
+      storageBytesUsed: (r.data.storageBytesUsed as number | undefined) ?? 0,
       createdAt: r.data.createdAt as number,
       members: members[i],
     })),
@@ -338,104 +267,98 @@ adminRoutes.get('/workspaces', async (c) => {
 
 /** Documentos: SOMENTE metadados técnicos (sem nome, sem texto, sem campos). */
 adminRoutes.get('/documents', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const { limit, offset } = page(c);
   const status = c.req.query('status');
-  const rows = await db
-    .select({
-      id: documents.id,
-      workspaceId: documents.workspaceId,
-      mime: documents.mime,
-      status: documents.status,
-      createdAt: documents.createdAt,
-      sizeBytes: documentVersions.sizeBytes,
-      pageCount: documentMetadata.pageCount,
-    })
-    .from(documents)
-    .leftJoin(documentVersions, eq(documentVersions.id, documents.currentVersionId))
-    .leftJoin(documentMetadata, eq(documentMetadata.documentId, documents.id))
-    .where(status ? eq(documents.status, status) : undefined)
-    .orderBy(desc(documents.createdAt))
-    .limit(limit)
-    .offset(offset);
-  return c.json({ documents: rows });
+  const rows = await fs.query('documents', {
+    group: true,
+    ...(status ? { where: [{ field: 'status', op: '==' as const, value: status }] } : {}),
+    orderBy: [{ field: 'createdAt', dir: 'desc' }],
+    limit,
+    offset,
+  });
+  return c.json({
+    documents: rows.map((r) => ({
+      id: r.id,
+      workspaceId: wsOf(r.path),
+      mime: r.data.mime as string,
+      status: r.data.status as string,
+      createdAt: r.data.createdAt as number,
+      sizeBytes: (r.data.sizeBytes as number | undefined) ?? null,
+      pageCount: (r.data.metadata as { pageCount?: number | null } | null)?.pageCount ?? null,
+    })),
+  });
 });
 
 // ---------- jobs, falhas e compartilhamentos ----------
 
 adminRoutes.get('/jobs', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const now = Date.now();
-  const executions = await db
-    .select({
-      id: workflowExecutions.id,
-      status: workflowExecutions.status,
-      startedAt: workflowExecutions.startedAt,
-      workspaceId: workflowDefinitions.workspaceId,
+  const execs = async (status: string, before: number) =>
+    (
+      await fs.query('workflowExecutions', {
+        group: true,
+        where: [
+          { field: 'status', op: '==', value: status },
+          { field: 'startedAt', op: '<', value: before },
+        ],
+        orderBy: [{ field: 'startedAt', dir: 'asc' }],
+        limit: 50,
+      })
+    ).map((r) => ({
+      id: r.id,
+      status: r.data.status as string,
+      startedAt: r.data.startedAt as number,
+      workspaceId: wsOf(r.path),
+    }));
+  const executions = [
+    ...(await execs('running', now - 15 * 60_000)),
+    ...(await execs('awaiting_approval', now - 7 * DAY)),
+  ]
+    .sort((a, b) => a.startedAt - b.startedAt)
+    .slice(0, 50);
+  const extractions = (
+    await fs.query('documents', {
+      group: true,
+      where: [
+        { field: 'status', op: '==', value: 'needs_text' },
+        { field: 'createdAt', op: '<', value: now - DAY },
+      ],
+      orderBy: [{ field: 'createdAt', dir: 'asc' }],
+      limit: 50,
     })
-    .from(workflowExecutions)
-    .innerJoin(workflowDefinitions, eq(workflowDefinitions.id, workflowExecutions.workflowId))
-    .where(
-      sql`(${workflowExecutions.status} = 'running' and ${workflowExecutions.startedAt} < ${now - 15 * 60_000})
-        or (${workflowExecutions.status} = 'awaiting_approval' and ${workflowExecutions.startedAt} < ${now - 7 * DAY})`,
-    )
-    .orderBy(asc(workflowExecutions.startedAt))
-    .limit(50);
-  const extractions = await db
-    .select({
-      id: documents.id,
-      workspaceId: documents.workspaceId,
-      createdAt: documents.createdAt,
-    })
-    .from(documents)
-    .where(and(eq(documents.status, 'needs_text'), lt(documents.createdAt, now - DAY)))
-    .orderBy(asc(documents.createdAt))
-    .limit(50);
+  ).map((r) => ({ id: r.id, workspaceId: wsOf(r.path), createdAt: r.data.createdAt as number }));
   return c.json({ executions, extractions });
 });
 
 adminRoutes.get('/failures', async (c) => {
-  const { db } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
   const since = Date.now() - 7 * DAY;
-  const executions = await db
-    .select({
-      id: workflowExecutions.id,
-      startedAt: workflowExecutions.startedAt,
-      workspaceId: workflowDefinitions.workspaceId,
+  const executions = (
+    await fs.query('workflowExecutions', {
+      group: true,
+      where: [
+        { field: 'status', op: '==', value: 'failed' },
+        { field: 'startedAt', op: '>', value: since },
+      ],
+      orderBy: [{ field: 'startedAt', dir: 'desc' }],
+      limit: 50,
     })
-    .from(workflowExecutions)
-    .innerJoin(workflowDefinitions, eq(workflowDefinitions.id, workflowExecutions.workflowId))
-    .where(and(eq(workflowExecutions.status, 'failed'), gt(workflowExecutions.startedAt, since)))
-    .orderBy(desc(workflowExecutions.startedAt))
-    .limit(50);
-  const extractions = await db
-    .select({
-      id: documents.id,
-      workspaceId: documents.workspaceId,
-      createdAt: documents.createdAt,
+  ).map((r) => ({ id: r.id, startedAt: r.data.startedAt as number, workspaceId: wsOf(r.path) }));
+  const extractions = (
+    await fs.query('documents', {
+      group: true,
+      where: [{ field: 'status', op: '==', value: 'extraction_failed' }],
+      orderBy: [{ field: 'createdAt', dir: 'desc' }],
+      limit: 50,
     })
-    .from(documents)
-    .where(eq(documents.status, 'extraction_failed'))
-    .orderBy(desc(documents.createdAt))
-    .limit(50);
+  ).map((r) => ({ id: r.id, workspaceId: wsOf(r.path), createdAt: r.data.createdAt as number }));
   return c.json({ executions, extractions });
 });
 
-adminRoutes.get('/shares', async (c) => {
-  const { db } = c.get('deps');
-  const rows = await db
-    .select({
-      id: sharedLinks.id,
-      workspaceId: sharedLinks.workspaceId,
-      expiresAt: sharedLinks.expiresAt,
-      revokedAt: sharedLinks.revokedAt,
-      createdAt: sharedLinks.createdAt,
-    })
-    .from(sharedLinks)
-    .orderBy(desc(sharedLinks.createdAt))
-    .limit(50);
-  return c.json({ featureImplemented: false, links: rows });
-});
+/** O compartilhamento por link ainda não existe (nenhuma rota, nenhum dado): sempre vazio. */
+adminRoutes.get('/shares', (c) => c.json({ featureImplemented: false, links: [] }));
 
 // ---------- denúncias e moderação ----------
 
@@ -467,26 +390,26 @@ async function loadReport(c: {
   return r;
 }
 
-/** O documento ainda vive no Postgres (fatia de documentos não migrada). */
-async function reportedDocument(db: AppVariables['deps']['db'], ref: string) {
-  return (
-    await db
-      .select({ id: documents.id, workspaceId: documents.workspaceId })
-      .from(documents)
-      .where(eq(documents.id, ref))
-      .limit(1)
+/** Procura o documento por id em todos os workspaces (consulta em grupo no campo `docId`). */
+async function reportedDocument(fs: ReturnType<typeof requireFirestore>, ref: string) {
+  const hit = (
+    await fs.query('documents', {
+      group: true,
+      where: [{ field: 'docId', op: '==', value: ref }],
+      limit: 1,
+    })
   )[0];
+  return hit ? { id: hit.id, workspaceId: wsOf(hit.path) } : undefined;
 }
 
 adminRoutes.post('/reports/:reportId/notify-owner', async (c) => {
-  const { db } = c.get('deps');
   const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const report = await loadReport(c);
   if (report.targetType !== 'document') {
     throw new AppError('CONFLICT', 409, 'Só denúncias de documento têm proprietário a avisar.');
   }
-  const doc = await reportedDocument(db, report.targetRef);
+  const doc = await reportedDocument(fs, report.targetRef);
   if (!doc) throw new AppError('NOT_FOUND', 404, 'O documento denunciado não existe mais.');
   const now = Date.now();
   const owners = await ownerIds(fs, doc.workspaceId);
@@ -562,7 +485,7 @@ adminRoutes.post('/reports/:reportId/dismiss', async (c) => {
  * auditoria e aviso posterior ao proprietário.
  */
 adminRoutes.post('/reports/:reportId/remove', async (c) => {
-  const { db, storage } = c.get('deps');
+  const { storage } = c.get('deps');
   const fs = requireFirestore(c.get('deps'));
   const me = c.get('user');
   const input = await parseBody(c, reportRemoveSchema);
@@ -587,10 +510,10 @@ adminRoutes.post('/reports/:reportId/remove', async (c) => {
       );
     }
   }
-  const doc = await reportedDocument(db, report.targetRef);
+  const doc = await reportedDocument(fs, report.targetRef);
   if (!doc) throw new AppError('NOT_FOUND', 404, 'O documento denunciado não existe mais.');
 
-  await deleteDocumentCascade(db, storage, doc, {
+  await deleteDocumentCascade(fs, storage, doc, {
     userId: me.id,
     action: 'admin.document_removed',
     meta: { reportId: report.id, urgent: input.urgent },
@@ -720,9 +643,8 @@ adminRoutes.delete('/quotas/:name', async (c) => {
 // ---------- retenção ----------
 
 adminRoutes.post('/maintenance/retention', async (c) => {
-  const { db } = c.get('deps');
   const fs = requireFirestore(c.get('deps'));
-  const result = await runRetention(fs, Date.now(), db);
+  const result = await runRetention(fs, Date.now());
   await fs.commit([
     auditWrite({
       userId: c.get('user').id,

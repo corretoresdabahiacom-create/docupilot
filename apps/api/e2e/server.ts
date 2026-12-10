@@ -1,19 +1,18 @@
 /**
  * Servidor de desenvolvimento para o teste de fumaça no navegador (apps/web/e2e/smoke.mjs).
- * NÃO é o Worker de produção: roda a mesma API (Hono) em Node, com Postgres em memória
- * (PGlite) e armazenamento em memória exposto em /__storage, no mesmo domínio do front
- * já compilado (apps/web/dist). Serve só para exercitar o fluxo completo localmente.
+ * NÃO é o Worker de produção: roda a mesma API (Hono) em Node, com o EMULADOR do Firestore
+ * (FIRESTORE_EMULATOR_HOST) e armazenamento em memória exposto em /__storage, no mesmo domínio do
+ * front já compilado (apps/web/dist). Serve só para exercitar o fluxo completo localmente.
+ * Suba com: npx firebase-tools emulators:exec --only firestore --project demo-docupilot "<comando>".
  */
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
-import { PGlite } from '@electric-sql/pglite';
-import { drizzle } from 'drizzle-orm/pglite';
-import { migrate } from 'drizzle-orm/pglite/migrator';
-import * as schema from '../src/db/schema';
 import { createApp } from '../src/app';
+import { emulatorTokenProvider } from '../src/firestore/auth';
+import { Firestore } from '../src/firestore/client';
+import { findUserByEmail } from '../src/store/identity';
 import { MemoryStorage } from '../src/storage/memory';
-import type { Db } from '../src/types';
 
 const PORT = Number(process.env.PORT ?? 8799);
 const ORIGIN = `http://localhost:${PORT}`;
@@ -33,14 +32,16 @@ class HttpMemoryStorage extends MemoryStorage {
   }
 }
 
-const client = new PGlite();
-const db = drizzle(client, { schema }) as unknown as Db;
-await migrate(db as unknown as Parameters<typeof migrate>[0], {
-  migrationsFolder: join(ROOT, 'apps/api/migrations'),
+const host = process.env.FIRESTORE_EMULATOR_HOST;
+if (!host) throw new Error('FIRESTORE_EMULATOR_HOST não definido (use emulators:exec).');
+const fs = new Firestore({
+  projectId: `demo-e2e${Date.now()}`,
+  baseUrl: `http://${host}`,
+  tokenProvider: emulatorTokenProvider,
 });
 const storage = new HttpMemoryStorage();
 const app = createApp({
-  db,
+  fs,
   storage,
   config: {
     environment: 'development',
@@ -84,11 +85,11 @@ createServer(async (req, res) => {
       return;
     }
     // SÓ neste servidor de teste: promove um usuário a administrador (em produção isso é feito
-    // por SQL, não há rota para virar admin).
+    // direto no documento do usuário, não há rota para virar admin).
     if (url.pathname === '/__e2e/promote') {
-      await client.query('update users set is_platform_admin = true where email = $1', [
-        url.searchParams.get('email'),
-      ]);
+      const user = await findUserByEmail(fs, url.searchParams.get('email') ?? '');
+      if (!user) return void res.writeHead(404).end();
+      await fs.update(`users/${user.id}`, { isPlatformAdmin: true });
       return void res.writeHead(204).end();
     }
     if (url.pathname.startsWith('/api/')) {

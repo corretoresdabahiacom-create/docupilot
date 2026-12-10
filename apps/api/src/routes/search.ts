@@ -1,18 +1,18 @@
-import { sql } from 'drizzle-orm';
-import { queryRows } from '../db/raw';
+/**
+ * Busca (Fase 9): índice próprio sobre o Firestore (ver `store/searchIndex.ts`). Candidatas por
+ * `array-contains` na chave do termo mais longo; conferência exata e ranking na memória; só páginas
+ * da versão atual de cada documento. A resposta mantém `mode: 'fts'`.
+ */
 import { Hono } from 'hono';
-import {
-  extractTokens,
-  searchQuerySchema,
-  SNIPPET_CLOSE,
-  SNIPPET_OPEN,
-  toTsQuery,
-} from '@docupilot/shared';
+import { extractTokens, searchQuerySchema, SNIPPET_CLOSE, SNIPPET_OPEN } from '@docupilot/shared';
 import { AppError } from '../errors';
 import { getFolderAccess } from '../access';
+import { requireFirestore } from '../firestoreDeps';
 import { requireAuth } from '../middleware/auth';
 import { requireWorkspacePermission } from '../middleware/workspace';
-import type { AppVariables, Db } from '../types';
+import { listDocuments, pagesPath } from '../store/documents';
+import { fold, queryKey, scorePage } from '../store/searchIndex';
+import type { AppVariables } from '../types';
 
 export const searchRoutes = new Hono<{ Variables: AppVariables }>();
 searchRoutes.use('*', requireAuth);
@@ -26,88 +26,8 @@ export interface SearchHit {
   snippet: string;
 }
 
-interface Params {
-  workspaceId: string;
-  q: string;
-  folderId?: string;
-  documentId?: string;
-  limit: number;
-  offset: number;
-  hiddenFolderIds?: string[];
-}
-
-type Row = {
-  document_id: string;
-  document_name: string;
-  folder_id: string | null;
-  page_number: number;
-  page_kind: string | null;
-  snippet?: string;
-  text?: string;
-};
-
-function folderClause(p: Params) {
-  const { folderId, documentId, hiddenFolderIds = [] } = p;
-  const parts = [];
-  // Pastas restritas às quais o usuário não tem acesso (Fase 7).
-  if (hiddenFolderIds.length > 0) {
-    parts.push(
-      sql`AND (d.folder_id IS NULL OR d.folder_id NOT IN (${sql.join(
-        hiddenFolderIds.map((id) => sql`${id}`),
-        sql`, `,
-      )}))`,
-    );
-  }
-  if (folderId)
-    parts.push(
-      folderId === 'root' ? sql`AND d.folder_id IS NULL` : sql`AND d.folder_id = ${folderId}`,
-    );
-  if (documentId) parts.push(sql`AND d.id = ${documentId}`);
-  return parts.length ? sql.join(parts, sql` `) : sql``;
-}
-
-/**
- * Busca textual do Postgres (`text_search` = tsvector 'simple' sobre o texto sem acento e em
- * minúsculas, migração 0001). Só páginas da versão atual de cada documento. O trecho destacado é
- * montado aqui (JS) para marcar o termo mesmo quando o texto original tem acento.
- */
-export async function searchFts(db: Db, p: Params): Promise<SearchHit[]> {
-  const match = toTsQuery(p.q);
-  if (!match) return [];
-  const tokens = extractTokens(p.q);
-  const rows = await queryRows<Row>(
-    db,
-    sql`
-    SELECT p.document_id AS document_id, d.name AS document_name, d.folder_id AS folder_id,
-           p.page_number AS page_number, dm.page_kind AS page_kind, p.text AS text
-    FROM document_pages p
-    JOIN documents d ON d.id = p.document_id AND d.current_version_id = p.version_id
-    LEFT JOIN document_metadata dm ON dm.document_id = d.id
-    WHERE p.workspace_id = ${p.workspaceId}
-      AND p.text_search @@ to_tsquery('simple', f_unaccent(lower(${match})))
-      ${folderClause(p)}
-    ORDER BY ts_rank(p.text_search, to_tsquery('simple', f_unaccent(lower(${match})))) DESC,
-             d.name, p.page_number
-    LIMIT ${p.limit} OFFSET ${p.offset}`,
-  );
-  return rows.map((r) => toHit({ ...r, snippet: buildSnippet(r.text ?? '', tokens) }));
-}
-
-function escapeLike(s: string): string {
-  return s.replace(/[\\%_]/g, (m) => `\\${m}`);
-}
-
-/** Minúsculas e sem acento, mantendo o comprimento (cada caractere vira o caractere-base). */
-function fold(s: string): string {
-  let out = '';
-  for (const ch of s) {
-    const base = ch.normalize('NFD')[0] ?? ch;
-    out += base.toLocaleLowerCase().length === 1 ? base.toLocaleLowerCase() : base;
-  }
-  return out;
-}
-
 const WORD_CHAR = /[\p{L}\p{N}]/u;
+const MAX_CANDIDATES = 1000;
 
 /** Trecho de ~120 caracteres ao redor da primeira ocorrência, com os termos marcados. */
 export function buildSnippet(text: string, tokens: string[]): string {
@@ -146,62 +66,56 @@ export function buildSnippet(text: string, tokens: string[]): string {
   return `${start > 0 ? '…' : ''}${out}${end < text.length ? '…' : ''}`;
 }
 
-/** Alternativa sem o índice de texto (LIKE). Não ignora acentos e é mais lenta. */
-export async function searchLike(db: Db, p: Params): Promise<SearchHit[]> {
-  const tokens = extractTokens(p.q);
-  if (tokens.length === 0) return [];
-  const conds = tokens.map((t) => sql`p.text LIKE ${`%${escapeLike(t)}%`} ESCAPE '\\'`);
-  const rows = await queryRows<Row>(
-    db,
-    sql`
-    SELECT p.document_id AS document_id, d.name AS document_name, d.folder_id AS folder_id,
-           p.page_number AS page_number, dm.page_kind AS page_kind, p.text AS text
-    FROM document_pages p
-    JOIN documents d ON d.id = p.document_id AND d.current_version_id = p.version_id
-    LEFT JOIN document_metadata dm ON dm.document_id = d.id
-    WHERE p.workspace_id = ${p.workspaceId} AND ${sql.join(conds, sql` AND `)}
-      ${folderClause(p)}
-    ORDER BY d.name, p.page_number
-    LIMIT ${p.limit} OFFSET ${p.offset}`,
-  );
-  return rows.map((r) => toHit({ ...r, snippet: buildSnippet(r.text ?? '', tokens) }));
-}
-
-function toHit(r: Row): SearchHit {
-  return {
-    documentId: r.document_id,
-    documentName: r.document_name,
-    folderId: r.folder_id,
-    pageNumber: r.page_number,
-    pageKind: r.page_kind ?? 'page',
-    snippet: r.snippet ?? '',
-  };
-}
-
 searchRoutes.get('/:workspaceId/search', requireWorkspacePermission('read'), async (c) => {
   const parsed = searchQuerySchema.safeParse(c.req.query());
-  if (!parsed.success || !toTsQuery(parsed.data.q)) {
+  const tokens = parsed.success ? extractTokens(parsed.data.q) : [];
+  if (!parsed.success || tokens.length === 0) {
     throw new AppError('VALIDATION_ERROR', 400, 'Consulta de busca inválida.');
   }
-  const { db } = c.get('deps');
-  const params = {
-    workspaceId: c.get('member').workspaceId,
-    hiddenFolderIds: (await getFolderAccess(c)).hiddenIds,
-    ...parsed.data,
-    // Pede um a mais para saber se há próxima página.
-    limit: parsed.data.limit + 1,
-  };
-  let mode: 'fts' | 'like' = 'fts';
-  let hits: SearchHit[];
-  try {
-    hits = await searchFts(db, params);
-  } catch (err) {
-    // Só cai para LIKE quando a coluna/função de busca não existe no banco; outros erros sobem.
-    const msg = err instanceof Error ? `${err.message} ${String(err.cause ?? '')}` : '';
-    if (!/text_search|f_unaccent|does not exist/i.test(msg)) throw err;
-    mode = 'like';
-    hits = await searchLike(db, params);
+  const fs = requireFirestore(c.get('deps'));
+  const workspaceId = c.get('member').workspaceId;
+  const hidden = new Set((await getFolderAccess(c)).hiddenIds);
+  const { folderId, documentId, limit, offset } = parsed.data;
+
+  const key = queryKey([...tokens].sort((x, y) => y.length - x.length)[0]!);
+  const candidates = await fs.query(pagesPath(workspaceId), {
+    where: [
+      { field: 'keys', op: 'array-contains', value: key },
+      ...(documentId ? [{ field: 'documentId', op: '==' as const, value: documentId }] : []),
+    ],
+    limit: MAX_CANDIDATES,
+  });
+  const docs = new Map((await listDocuments(fs, workspaceId)).map((d) => [d.id, d]));
+
+  const scored: Array<{ hit: SearchHit; score: number; text: string }> = [];
+  for (const r of candidates) {
+    const d = docs.get(r.data.documentId as string);
+    if (!d || d.currentVersionId !== r.data.versionId) continue;
+    if (d.folderId && hidden.has(d.folderId)) continue;
+    if (folderId && (folderId === 'root' ? d.folderId !== null : d.folderId !== folderId)) continue;
+    const text = r.data.text as string;
+    const score = scorePage(text, tokens);
+    if (score === 0) continue;
+    scored.push({
+      score,
+      text,
+      hit: {
+        documentId: d.id,
+        documentName: d.name,
+        folderId: d.folderId,
+        pageNumber: r.data.pageNumber as number,
+        pageKind: d.metadata?.pageKind ?? 'page',
+        snippet: '',
+      },
+    });
   }
-  const hasMore = hits.length > parsed.data.limit;
-  return c.json({ mode, hasMore, results: hits.slice(0, parsed.data.limit) });
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.hit.documentName.localeCompare(b.hit.documentName) ||
+      a.hit.pageNumber - b.hit.pageNumber,
+  );
+  const page = scored.slice(offset, offset + limit);
+  const results = page.map((x) => ({ ...x.hit, snippet: buildSnippet(x.text, tokens) }));
+  return c.json({ mode: 'fts', hasMore: scored.length > offset + limit, results });
 });

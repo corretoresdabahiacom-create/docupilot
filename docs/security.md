@@ -6,7 +6,7 @@
 | Sessão                            | Token aleatório de 256 bits; só o SHA-256 fica no banco; cookie `HttpOnly`, `SameSite=Lax`, `Secure` + prefixo `__Host-` em produção; rotação após 24 h; validade de 30 dias; logout apaga a sessão no servidor                                                                                                                           |
 | CSRF                              | `SameSite=Lax` + checagem de `Origin` (ou `X-Requested-With`) nas rotas que alteram estado                                                                                                                                                                                                                                                |
 | Enumeração de usuários            | Login devolve a mesma resposta para senha errada e e-mail inexistente (com hash descartável para igualar o tempo)                                                                                                                                                                                                                         |
-| Força bruta                       | 5 falhas em 15 min bloqueiam o e-mail por 15 min (contador no Postgres, só escreve em falha)                                                                                                                                                                                                                                              |
+| Força bruta                       | 5 falhas em 15 min bloqueiam o e-mail por 15 min (contador no Firestore, só escreve em falha)                                                                                                                                                                                                                                             |
 | Anti-robô                         | Turnstile em cadastro, login e upload; em produção sem segredo a rota recusa                                                                                                                                                                                                                                                              |
 | Upload                            | URL assinada de 5 min; checksum SHA-256 assinado; magic bytes e tamanho real conferidos; objeto inválido é excluído; tipos em lista fechada                                                                                                                                                                                               |
 | Multi-tenant                      | Toda rota de workspace passa por `requireWorkspacePermission`; não-membro recebe 404; testes cobrem usuário B contra recursos de A                                                                                                                                                                                                        |
@@ -36,11 +36,11 @@
 - A criptografia dos perfis **não foi testada em Cloudflare real** (WebCrypto no Workers) nem tem rotação de chave: trocar `PII_ENCRYPTION_KEY` invalida os perfis existentes.
 - Valores decifrados ficam em memória do navegador durante o preenchimento; não há proteção contra extensões maliciosas ou máquina comprometida.
 - Tiptap/`docx` não foram avaliados contra conteúdo adversarial além dos testes do validador; o servidor não confia no navegador (revalida), mas o editor roda na origem do app, então XSS por extensão do editor depende de manter a lista fechada de nós e marcas.
-- Fase 6 não foi testada no Worker real (CPU de `validateDoc` em documentos grandes; CPU de 10 ms e TLS do postgres.js no Worker).
+- Fase 6 não foi testada no Worker real (CPU de `validateDoc` em documentos grandes; CPU de 10 ms no Worker).
 
-## Supabase: exposição pública do schema
+## Firestore: exposição e segredos
 
-O Supabase expõe o schema `public` por PostgREST (chaves `anon`/`authenticated`). A migração `0001` liga **RLS em todas as tabelas sem nenhuma policy** e revoga os privilégios de `anon`/`authenticated`: a API pública não lê nem escreve nada. O app acessa o banco só pelo Worker, com a connection string (segredo). Não verificado contra um projeto Supabase real (rodar o _Security Advisor_ do painel após aplicar as migrações).
+O Firestore só é acessado pelo Worker, com a **service account** (segredo `FIREBASE_SERVICE_ACCOUNT`, nunca no repositório nem no chat). O app **não usa o SDK do navegador** nem expõe a chave web para acessar dados: os clientes falam só com `/api/*`. **Recomendado**: publicar regras que neguem todo acesso de cliente (`allow read, write: if false;`), já que a service account ignora as regras. Isso **não foi aplicado** a um projeto real. Perfis pessoais ficam em `users/{uid}/profiles` (AES-GCM com AAD = id + dono); o painel admin nunca lista esse caminho.
 
 ## Empresas e convites (Fase 7)
 
@@ -54,9 +54,9 @@ O Supabase expõe o schema `public` por PostgREST (chaves `anon`/`authenticated`
 | Pastas restritas  | 404 para quem não tem acesso; `view` não altera dados; concessões apagadas ao sair/ser removido                                                       |
 | E-mail de membros | só aparece para owner/admin                                                                                                                           |
 | Histórico         | só metadados; nunca conteúdo de documento                                                                                                             |
-| Supabase          | `folder_members` com RLS ligado e sem policies (migração `0002`)                                                                                      |
+| Firestore         | `folderGrants` só acessível pelo Worker (service account); regras de negação total recomendadas e **não** aplicadas                                   |
 
-Pendências desta fase: ver `docs/limitations.md` (Fase 7); nada foi testado no Supabase nem no Worker reais.
+Pendências desta fase: ver `docs/limitations.md` (Fase 7); nada foi testado no Firestore nem no Worker reais.
 
 ## Administração e validação (Fase 8)
 
@@ -72,4 +72,4 @@ Pendências desta fase: ver `docs/limitations.md` (Fase 7); nada foi testado no 
 | Upload malicioso    | tipo por assinatura (magic bytes), limites de tamanho/cota, texto sempre escapado (ver fases 1–2)                            |
 | Retenção            | auditoria 180 d; sessões, convites, contadores e denúncias resolvidas apagados por cron diário                               |
 
-Não verificado: cron e conexão no Worker/Supabase reais; Turnstile real; teste de intrusão externo.
+Não verificado: cron e conexão no Worker/Firestore reais; Turnstile real; teste de intrusão externo.

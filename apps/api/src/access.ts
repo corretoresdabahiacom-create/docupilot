@@ -1,8 +1,7 @@
-import { and, eq } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { Permission, Role } from '@docupilot/shared';
-import { documents } from './db/schema';
 import type { Firestore } from './firestore/client';
+import { getDocument } from './store/documents';
 import { grantsOfUser, listFolders } from './store/folders';
 import { forbidden, notFound } from './errors';
 import { requireFirestore } from './firestoreDeps';
@@ -128,15 +127,8 @@ export async function assertFolderAccess(
 
 /** Documento do workspace da requisição, já com a checagem de acesso por pasta. */
 export async function loadAccessibleDocument(c: Ctx, documentId: string) {
-  const { db } = c.get('deps');
   const { workspaceId } = c.get('member');
-  const doc = (
-    await db
-      .select()
-      .from(documents)
-      .where(and(eq(documents.id, documentId), eq(documents.workspaceId, workspaceId)))
-      .limit(1)
-  )[0];
+  const doc = await getDocument(requireFirestore(c.get('deps')), workspaceId, documentId);
   if (!doc) throw notFound();
   await assertFolderAccess(c, doc.folderId);
   return doc;

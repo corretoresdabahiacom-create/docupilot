@@ -1,15 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { MAX_PROFILES_PER_USER } from '@docupilot/shared';
 import { toBase64 } from '../crypto/pii';
-import {
-  Client,
-  createTestEnv,
-  eq,
-  pdfBytes,
-  registerUser,
-  schema,
-  type TestEnv,
-} from '../test/helpers';
+import { Client, createTestEnv, registerUser, type TestEnv } from '../test/helpers';
 
 const KEY = toBase64(crypto.getRandomValues(new Uint8Array(32)));
 const CPF = '111.444.777-35';
@@ -37,15 +29,19 @@ const create = async (c: Client = a.client, over: Record<string, unknown> = {}) 
   expect(res.status).toBe(201);
   return res.json.id as string;
 };
-const auditActions = async () =>
-  (await env.db.select().from(schema.auditLogs)).map((r) => r.action);
+const profileDocs = async (userId = a.userId) =>
+  (await env.fs.query(`users/${userId}/profiles`)).map(
+    (r) => ({ id: r.id, ...r.data }) as { id: string; iv: string; encryptedPayload: string },
+  );
+const auditDump = async () => (await env.fs.query('auditLogs', { limit: 1000 })).map((r) => r.data);
+const auditActions = async () => (await auditDump()).map((r) => r.action as string);
 
 describe('consentimento', () => {
   it('sem consentimento ativo, criar é 403 CONSENT_REQUIRED e nada é gravado', async () => {
     const res = await a.client.post('/api/me/profiles', body());
     expect(res.status).toBe(403);
     expect(res.json.error.code).toBe('CONSENT_REQUIRED');
-    expect(await env.db.select().from(schema.personalDataProfiles)).toHaveLength(0);
+    expect(await profileDocs()).toHaveLength(0);
   });
 
   it('com consentimento cria; revogar bloqueia criar/alterar mas mantém ler, exportar e excluir', async () => {
@@ -109,14 +105,14 @@ describe('conteúdo e validação', () => {
 
   it('atualiza com novo IV e mantém o mesmo id', async () => {
     const id = await create();
-    const before = (await env.db.select().from(schema.personalDataProfiles))[0]!;
+    const before = (await profileDocs())[0]!;
     const put = await a.client.request(
       'PUT',
       `/api/me/profiles/${id}`,
       body({ label: 'Novo', fields: { cpf: CPF, city: 'Salvador' } }),
     );
     expect(put.status).toBe(200);
-    const after = (await env.db.select().from(schema.personalDataProfiles))[0]!;
+    const after = (await profileDocs())[0]!;
     expect(after.iv).not.toBe(before.iv);
     expect(after.encryptedPayload).not.toBe(before.encryptedPayload);
     expect((await a.client.get(`/api/me/profiles/${id}`)).json.fields).toEqual({
@@ -147,7 +143,7 @@ describe('isolamento entre usuários', () => {
       (await b.client.request('DELETE', `/api/me/profiles/${id}`, { confirm: true })).status,
     ).toBe(404);
     expect((await b.client.get('/api/me/profiles')).json.profiles).toEqual([]);
-    expect(await env.db.select().from(schema.personalDataProfiles)).toHaveLength(1);
+    expect(await profileDocs()).toHaveLength(1);
   });
 
   it('sem login é 401', async () => {
@@ -163,12 +159,12 @@ describe('criptografia em repouso', () => {
 
   it('o banco não contém o dado em texto puro', async () => {
     await create();
-    const row = (await env.db.select().from(schema.personalDataProfiles))[0]!;
+    const row = (await profileDocs())[0]!;
     const dump = JSON.stringify(row);
     for (const secret of [CPF, CPF_DIGITS, NAME, '1990-03-05', 'Zacarias']) {
       expect(dump).not.toContain(secret);
     }
-    const audit = JSON.stringify(await env.db.select().from(schema.auditLogs));
+    const audit = JSON.stringify(await auditDump());
     expect(audit).not.toContain(CPF_DIGITS);
     expect(audit).not.toContain(NAME);
   });
@@ -186,12 +182,9 @@ describe('criptografia em repouso', () => {
 
   it('adulterar o texto cifrado faz a leitura falhar, sem vazar nada', async () => {
     const id = await create();
-    const row = (await env.db.select().from(schema.personalDataProfiles))[0]!;
+    const row = (await profileDocs())[0]!;
     const flipped = (row.encryptedPayload[0] === 'A' ? 'B' : 'A') + row.encryptedPayload.slice(1);
-    await env.db
-      .update(schema.personalDataProfiles)
-      .set({ encryptedPayload: flipped })
-      .where(eq(schema.personalDataProfiles.id, id));
+    await env.fs.update(`users/${a.userId}/profiles/${id}`, { encryptedPayload: flipped });
     const res = await a.client.get(`/api/me/profiles/${id}`);
     expect(res.status).toBe(500);
     expect(JSON.stringify(res.json)).not.toContain(CPF_DIGITS);
@@ -199,10 +192,10 @@ describe('criptografia em repouso', () => {
 
   it('trocar a linha de dono no banco (AAD) impede a leitura', async () => {
     const id = await create();
-    await env.db
-      .update(schema.personalDataProfiles)
-      .set({ userId: b.userId })
-      .where(eq(schema.personalDataProfiles.id, id));
+    // Copia o documento cifrado para a conta de outro usuário (o AAD amarra o dono).
+    const copy: Record<string, unknown> = { ...(await profileDocs())[0]! };
+    delete copy.id;
+    await env.fs.set(`users/${b.userId}/profiles/${id}`, copy as never);
     const res = await b.client.get(`/api/me/profiles/${id}`);
     expect(res.status).toBe(500);
     expect(JSON.stringify(res.json)).not.toContain(CPF_DIGITS);
@@ -212,7 +205,7 @@ describe('criptografia em repouso', () => {
     const id = await create();
     const other = { ...env.config, piiKey: toBase64(crypto.getRandomValues(new Uint8Array(32))) };
     const { createApp } = await import('../app');
-    const app = createApp({ db: env.db, fs: env.fs, storage: env.storage, config: other });
+    const app = createApp({ fs: env.fs, storage: env.storage, config: other });
     const res = await app.request(`http://localhost/api/me/profiles/${id}`, {
       headers: { cookie: a.client.cookie },
     });
@@ -234,7 +227,7 @@ describe('sem chave configurada (R4)', () => {
       const res = await u.client.post('/api/me/profiles', body());
       expect(res.status).toBe(503);
       expect(res.json.error.code).toBe('SERVICE_NOT_CONFIGURED');
-      expect(await e.db.select().from(schema.personalDataProfiles)).toHaveLength(0);
+      expect(await e.fs.query(`users/${u.userId}/profiles`)).toHaveLength(0);
       const health = await new Client(e).get('/api/health');
       expect(health.json.pii).toEqual({ configured: false });
     },
@@ -269,50 +262,19 @@ describe('auditoria', () => {
       400,
     );
     expect((await a.client.request('DELETE', `/api/me/profiles/${id}`, {})).status).toBe(400);
-    expect(await env.db.select().from(schema.personalDataProfiles)).toHaveLength(1);
+    expect(await profileDocs()).toHaveLength(1);
   });
 });
 
 describe('exclusão', () => {
-  it('apaga o perfil e os campos extraídos que apontam para ele (e só esses)', async () => {
+  it('apaga o perfil e registra auditoria sem o conteúdo', async () => {
     await grant(a.client);
     const id = await create();
-    // Documento qualquer para pendurar os campos de teste.
-    const ws = `/api/workspaces/${a.workspaceId}`;
-    const bytes = pdfBytes(300);
-    const created = await a.client.post(`${ws}/uploads`, {
-      fileName: 'x.pdf',
-      mime: 'application/pdf',
-      size: bytes.length,
-      sha256: '1'.padStart(64, '0'),
-    });
-    env.storage!.put(`ws/${a.workspaceId}/${created.json.uploadId}`, bytes);
-    const done = await a.client.post(`${ws}/uploads/${created.json.uploadId}/complete`);
-    const documentId = done.json.document.id as string;
-    const versionId = done.json.versionId as string;
-    const base = {
-      documentId,
-      versionId,
-      workspaceId: a.workspaceId,
-      fieldType: 'cpf',
-      rawValue: CPF,
-      normalizedValue: CPF_DIGITS,
-      patternId: 'cpf',
-      confidence: 1,
-      sourceKind: 'deterministic',
-    };
-    await env.db.insert(schema.extractedFields).values([
-      { ...base, personalProfileId: id },
-      { ...base, personalProfileId: null },
-    ] as never);
-    expect(await env.db.select().from(schema.extractedFields)).toHaveLength(2);
-
     expect(
       (await a.client.request('DELETE', `/api/me/profiles/${id}`, { confirm: true })).status,
     ).toBe(200);
-    expect(await env.db.select().from(schema.personalDataProfiles)).toHaveLength(0);
-    const left = await env.db.select().from(schema.extractedFields);
-    expect(left).toHaveLength(1);
-    expect(left[0]?.personalProfileId).toBeNull();
+    expect(await profileDocs()).toHaveLength(0);
+    expect(await auditActions()).toContain('profile.deleted');
+    expect((await a.client.get(`/api/me/profiles/${id}`)).status).toBe(404);
   });
 });

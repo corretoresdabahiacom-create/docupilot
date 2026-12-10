@@ -1,7 +1,7 @@
 name = "docupilot-api"
 main = "src/worker.ts"
 compatibility_date = "2026-10-01"
-# postgres.js precisa de sockets TCP/Buffer do runtime Node (chave de nível raiz, antes das tabelas).
+# nodejs_compat: Buffer/crypto do runtime Node (chave de nível raiz, antes das tabelas).
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
@@ -9,14 +9,16 @@ ENVIRONMENT = "production"
 # Origens do front-end autorizadas a chamar a API, separadas por vírgula.
 ALLOWED_ORIGINS = ""
 
-# Retenção diária (auditoria 180 d, sessões, links expirados, denúncias resolvidas). 04:00 UTC.
+# Retenção diária (auditoria 180 d, sessões, convites usados/expirados, denúncias resolvidas). 04:00 UTC.
 [triggers]
 crons = ["0 4 * * *"]
 
-# Banco: Postgres no Supabase. NÃO há binding: a connection string do POOLER (porta 6543, modo
-# transaction) é um segredo e nunca vai ao repositório:
-#   wrangler secret put DATABASE_URL
-# Sem ela a API responde 503 SERVICE_NOT_CONFIGURED (exceto /health).
+# Banco: Firestore (Firebase, plano Spark) via REST. NÃO há binding. O ID do projeto não é segredo;
+# a chave da service account é e nunca vai ao repositório:
+#   wrangler secret put FIREBASE_SERVICE_ACCOUNT     (JSON inteiro da chave)
+# Sem as duas variáveis a API responde 503 SERVICE_NOT_CONFIGURED (exceto /health).
+# FIREBASE_PROJECT_ID pode ficar em [vars] (ex.: "docupilor") ou ser definido no painel.
+# Índices: `firebase deploy --only firestore:indexes` com apps/api/firestore.indexes.json.
 
 # Armazenamento (R2) fica DESLIGADO até o usuário ativar o R2 na própria conta.
 # Depois de ativar, descomente e configure os segredos (nunca no repositório):

@@ -4,11 +4,9 @@ import { runRetention } from '../retention';
 import {
   Client,
   createTestEnv,
-  eq,
   makePlatformAdmin,
   pdfBytes,
   registerUser,
-  schema,
   type TestEnv,
 } from '../test/helpers';
 
@@ -209,12 +207,7 @@ describe('denúncias', () => {
     const done = (await admin.client.get('/api/admin/reports?status=removed')).json.reports[0];
     expect(done).toMatchObject({ resolution: 'removed', resolvedBy: admin.userId });
     // contadores do workspace voltam a zero
-    const ws = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0];
+    const ws = await env.fs.get(`workspaces/${owner.workspaceId}`);
     expect(ws).toMatchObject({ documentCount: 0, storageBytesUsed: 0 });
     // já resolvida: não repete
     expect((await admin.client.post(`/api/admin/reports/${rep.id}/remove`, {})).status).toBe(409);
@@ -329,14 +322,21 @@ describe('jobs travados e retenção', () => {
   it('lista execução parada e extração esquecida, sem conteúdo', async () => {
     const wf = await owner.client.get(`/api/workspaces/${owner.workspaceId}/workflows`);
     expect(wf.status).toBe(200);
-    const [def] = await env.db
-      .insert(schema.workflowDefinitions)
-      .values({ workspaceId: owner.workspaceId, name: 'segredo-fluxo', createdBy: owner.userId })
-      .returning();
-    await env.db.insert(schema.workflowExecutions).values({
-      workflowId: def!.id,
+    const defId = crypto.randomUUID();
+    await env.fs.set(`workspaces/${owner.workspaceId}/workflows/${defId}`, {
+      name: 'segredo-fluxo',
+      steps: '[]',
+      stepCount: 0,
+      createdBy: owner.userId,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await env.fs.set(`workspaces/${owner.workspaceId}/workflowExecutions/${crypto.randomUUID()}`, {
+      workflowId: defId,
       status: 'running',
       startedAt: Date.now() - 3_600_000,
+      finishedAt: null,
+      stepLog: null,
     });
     const jobs = await admin.client.get('/api/admin/jobs');
     expect(jobs.json.executions).toHaveLength(1);

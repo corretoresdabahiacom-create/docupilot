@@ -1,7 +1,7 @@
 # Limitações atuais (Fase 5)
 
 - **Geração de documentos e automação, empresas e administração** ainda não existem (Fases 6 a 8).
-- **Nada foi validado em Cloudflare real** (Supabase, R2, Workers, CPU de 10 ms, TLS do postgres.js no Worker). Os testes rodam em Postgres embutido (PGlite) com armazenamento em memória.
+- **Nada foi validado em Cloudflare nem Firebase reais** (Firestore, R2, Workers, CPU de 10 ms). Os testes rodam no **emulador do Firestore** com armazenamento em memória; a service account (`FIREBASE_SERVICE_ACCOUNT`) ainda não foi configurada, então nenhuma requisição ao Firestore real foi feita.
 - **Texto**: DOCX mostra só texto (sem layout, tabelas ou imagens). PDFs com mais de 300 páginas, ou com uma página de mais de 30.000 caracteres, não são extraídos.
 - **PDF com texto ilegível** vira `extraction_failed` e não oferece OCR (decisão do briefing); só `needs_ocr` abre o OCR.
 - **OCR** é experimental: só desktop, 10 páginas por execução, imagens até 5 MB, qualidade variável, e depende do jsDelivr (ou de cópia própria). **Não foi executado** neste ambiente; só a lógica de proteção e envio foi testada.
@@ -24,7 +24,7 @@
 - **Campo obrigatório vazio (AcroForm)** e **SimHash** são calculados no navegador; o servidor não consegue refazê-los. O leitor de AcroForm com pdf.js **não foi testado com um PDF real**.
 - **Resumo** é extrativo (frases originais); sem IA externa não há resumo por cláusulas ou obrigações, nem perguntas em linguagem natural.
 - **Idioma**: detector próprio (pt/en/es), sem `franc`; textos curtos resultam em `und`.
-- **Lotes atômicos** (`runBatch`) usam `db.transaction` + `toSQL()`; validado em PGlite, não no Supabase real.
+- **Atomicidade**: escritas de várias entidades usam `commit` do Firestore (até 500 operações, tudo ou nada) e transações com repetição; validado no emulador, não no Firestore real. Remoção em cascata de páginas/campos (volume maior) roda em lotes depois do lote atômico e é best-effort (sobra lixo invisível, nunca documento sem arquivo).
 - **Quotas**: inclui 300 análises/mês.
 
 ## Fase 4 (comparação)
@@ -60,14 +60,14 @@
 - **Workflows**: lineares, até 10 passos, sem edição na interface (para mudar, crie outro e exclua o antigo; a API tem `PUT`). `compare` no servidor é **só de campos extraídos** (resumo), não de texto ou cláusulas. Só lê análises já feitas: sem análise atualizada o passo falha, nunca inventa dados. O tempo de 5 min e os 30 s por passo valem para o **tempo ativo**; a espera por aprovação não tem prazo (execuções pendentes só saem por decisão ou cancelamento).
 - **Retry** só cobre falha transitória (erro do banco, tempo do passo); como todos os passos são locais e rápidos, na prática raramente dispara. É coberto por testes do motor com executores simulados.
 - **Aprovação em equipe**: vale a permissão `approve` do papel; o bloqueio de "quem iniciou" compara usuários, então um dono que inicia a execução não pode aprová-la, mas outro membro com a permissão pode.
-- **Não testado no Cloudflare real**: os 10 ms de CPU e o handshake TLS do postgres.js nas rotas de workflow e de documentos criados; a validação de documentos grandes pode ser cara em CPU. Tiptap, `docx` e `pdf-lib` foram testados em jsdom e em Chromium contra a API em Node, **não** em navegadores diversos nem em celulares reais.
+- **Não testado no Cloudflare real**: os 10 ms de CPU nas rotas de workflow e de documentos criados; a validação de documentos grandes pode ser cara em CPU. Tiptap, `docx` e `pdf-lib` foram testados em jsdom e em Chromium contra a API em Node, **não** em navegadores diversos nem em celulares reais.
 - O teste de fumaça em Chromium agora tem 45 verificações.
 
-- **Migração para Supabase (D16)**: o projeto Supabase ainda **não existe** (será criado pelo usuário com outro e-mail) e as migrações `0000`/`0001` **nunca foram aplicadas** a um Postgres real do Supabase; só ao PGlite. Não há dados a migrar (o D1 nunca foi criado).
+- **Migração do Postgres/Supabase para o Firestore (D19)**: o Postgres foi removido (Drizzle, `postgres.js`, PGlite, migrações). Não há dados a migrar (nenhum banco de produção chegou a existir).
 
 ## Fase 7 (empresas)
 
-- **Não validado no Supabase real**: a migração `0002` só rodou em PGlite; o projeto Supabase ainda não existe.
+- **Pastas e concessões** vivem no Firestore (`workspaces/{ws}/folders`, `folderGrants`); a regra de acesso é a mesma e foi testada no emulador.
 - **Convites sem e-mail**: o link é entregue por quem convida (copiar e enviar). Não há reenvio nem convite por e-mail.
 - **Sem transferência de propriedade** nem exclusão de empresa/workspace; o proprietário não pode sair. Não há múltiplos proprietários.
 - **Papel na organização** (`organization_members`) não concede acesso a workspaces; serve só para criar novos workspaces. Remover alguém de um workspace não o remove da organização.
@@ -78,9 +78,19 @@
 
 ## Fase 8 (administração e validação)
 
-- **Não validado em produção**: o `scheduled()` (retenção), o `postgres.js` no Worker e as migrações `0002`/`0003` nunca rodaram em Worker/Supabase reais; só em Node + PGlite. O limite de 500 MB do Supabase e os limites do plano gratuito da Cloudflare **não foram verificados**.
-- **Teste de carga é local**: `autocannon` contra Node + PGlite em memória (uma máquina, 10 conexões, 10 s): `/api/health` ≈ 1 900 req/s; listar documentos ≈ 290 req/s (p99 53 ms); busca ≈ 180 req/s (p99 84 ms). **Não representa** Workers + Supabase (latência de rede, pooler, CPU de 10 ms). Não há teste de carga de upload nem de extração.
+- **Não validado em produção**: o `scheduled()` (retenção) e o cliente REST do Firestore em Worker real; os índices de `apps/api/firestore.indexes.json` **nunca foram implantados**. Os limites do plano Spark e da Cloudflare **não foram verificados**.
+- **Teste de carga é antigo**: foi medido contra Node + Postgres embutido (PGlite) antes da Fase 9 e **não vale mais** para o Firestore; não há medição nova. Não há teste de carga de upload nem de extração.
 - **Lighthouse** (v11, Chromium local, mobile simulado, tela de login servida por Node, sem CDN/HTTP/2): desempenho 70, acessibilidade 100, boas práticas 96, SEO 92, PWA 100. LCP 5,1 s sob throttling "slow 4G" simulado; o resto do bundle ainda é grande (`pdf.worker` 1,2 MB e o editor, carregados só nas telas que usam). Nota de desempenho em produção (com CDN e compressão) **não medida**. Só a tela de login foi auditada, não as internas.
-- **Painel admin**: o primeiro admin é definido por SQL; não há reautenticação para ações sensíveis, nem 2FA, nem trilha de aprovação dupla. O consumo de Workers/R2/Supabase **não é medido** pelo app (confira nos painéis dos provedores). Links públicos de compartilhamento **não existem** (contadores zerados, sinalizado na tela).
+- **Painel admin**: o primeiro admin é definido direto no documento (`users/{id}.isPlatformAdmin = true`); não há reautenticação para ações sensíveis, nem 2FA, nem trilha de aprovação dupla. O consumo de Workers/R2/Firestore **não é medido** pelo app (confira nos painéis dos provedores). Links públicos de compartilhamento **não existem** (contadores zerados, sinalizado na tela).
 - **Denúncias**: só documento pode ser removido; o dono não consegue contestar pelo app (apenas recebe aviso); o aviso é só no app (sem e-mail). A limitação de 5/hora usa o hash do IP e atrás de NAT compartilhado pode bloquear denunciantes legítimos.
 - **Varredura de segurança automatizada** cobre rotas registradas no Hono; ela não substitui teste de intrusão, revisão de dependências nem verificação do WAF/Turnstile reais.
+
+## Fase 9 — Firestore (limitações novas)
+
+- **Busca textual mais fraca que o `tsvector`**: índice próprio por prefixos de 3 a 6 letras por palavra (sem acento, sem maiúsculas), limite de 3000 chaves por página e de 1000 páginas candidatas por consulta. Termos de 1–2 letras só casam como palavra inteira; só o **último** termo da busca casa por prefixo; sem relevância além da contagem de ocorrências; sem busca por trecho no meio da palavra. Cada busca lê até 1000 páginas e os documentos do workspace (**custo de leitura** no plano Spark).
+- **Cotas do plano Spark (leituras/escritas por dia) não verificadas**; listagens de documentos, duplicados e anexos faltantes leem até 1000 documentos por chamada; a visão geral do admin usa agregações de coleção em grupo.
+- **Limite de 1000 documentos** considerado nas comparações (duplicados/anexos) e na busca (junção em memória); workspaces maiores precisarão de outro desenho.
+- **Índices**: consultas compostas e em grupo exigem `firebase deploy --only firestore:indexes` (arquivo `apps/api/firestore.indexes.json`); o emulador não exige, então **falta de índice só aparece em produção**.
+- **Perfis pessoais** deixaram de ter vínculo com campos extraídos (o vínculo nunca foi gravado pelo app; a exclusão em cascata antiga foi removida e seu teste substituído).
+- **Limite de versões por documento** agora é conferido pelo contador `versionCount` (o teste simula o contador em 50 em vez de criar 49 versões).
+- **Tamanho de documento**: o Firestore limita cada documento a 1 MiB (texto de página, definição de workflow e conteúdo de documento criado precisam caber).

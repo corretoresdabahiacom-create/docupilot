@@ -4,18 +4,22 @@ import {
   addMember,
   Client,
   createTestEnv,
-  eq,
   pdfBytes,
   registerUser,
-  schema,
   setSetting,
   type TestEnv,
 } from '../test/helpers';
-import { buildSnippet, searchLike } from './search';
+import { searchKeys, scorePage } from '../store/searchIndex';
+import { buildSnippet } from './search';
 
 let env: TestEnv;
 let owner: Awaited<ReturnType<typeof registerUser>>;
 let counter = 0;
+/** Documento do workspace do dono (contadores atômicos) e páginas de texto gravadas. */
+const wsDoc = async () => (await env.fs.get(`workspaces/${owner.workspaceId}`))!;
+const pageDocs = async () => env.fs.query(`workspaces/${owner.workspaceId}/pages`, { limit: 1000 });
+const count = (coll: string) => env.fs.count(`workspaces/${owner.workspaceId}/${coll}`);
+
 beforeEach(async () => {
   env = await createTestEnv();
   owner = await registerUser(env, 'owner@example.com');
@@ -205,8 +209,8 @@ describe('extração e busca (E2E)', () => {
       extractedBy: 'client',
     });
     expect(put.status).toBe(200);
-    const stored = await env.db.select().from(schema.documentPages);
-    expect(stored[0]!.text).toBe('abcdef ghi jkl mno pqr');
+    const stored = await pageDocs();
+    expect(stored[0]!.data.text).toBe('abcdef ghi jkl mno pqr');
 
     const bad = await owner.client.request('PUT', pagesUrl(d), {
       pages: [{ pageNumber: 2, text: '�'.repeat(80) }],
@@ -245,12 +249,7 @@ describe('extração e busca (E2E)', () => {
     const fresh = await owner.client.get(`${ws()}/search?q=banana`);
     expect(old.json.results).toEqual([]);
     expect(fresh.json.results).toHaveLength(1);
-    const w = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0]!;
+    const w = await wsDoc();
     expect(w.textCharsUsed).toBe('versão nova do texto banana'.length);
   });
 
@@ -267,13 +266,8 @@ describe('extração e busca (E2E)', () => {
     expect(ocr.status).toBe(200);
     const detail = await owner.client.get(`${ws()}/documents/${d.documentId}`);
     expect(detail.json.document.status).toBe('needs_ocr');
-    expect(await env.db.select().from(schema.documentPages)).toHaveLength(0);
-    const w = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0]!;
+    expect(await pageDocs()).toHaveLength(0);
+    const w = await wsDoc();
     expect(w.textCharsUsed).toBe(0);
   });
 
@@ -352,9 +346,9 @@ describe('OCR e consentimento', () => {
     expect((await owner.client.post('/api/me/consents', { purpose: 'browser_ocr' })).status).toBe(
       200,
     );
-    const rows = await env.db.select().from(schema.userConsents);
+    const rows = await env.fs.query(`users/${owner.userId}/consents`);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.provider).toContain('tesseract');
+    expect(rows[0]!.data.provider).toContain('tesseract');
 
     await extract(d, pages, 'client_ocr');
     const detail = await owner.client.get(`${ws()}/documents/${d.documentId}`);
@@ -426,12 +420,7 @@ describe('duplicados e versões', () => {
     const res = await owner.client.get(`${ws()}/search?q=primeira`);
     expect(res.json.results).toEqual([]);
 
-    const w = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0]!;
+    const w = await wsDoc();
     expect(w.documentCount).toBe(1);
   });
 
@@ -463,29 +452,16 @@ describe('duplicados e versões', () => {
     );
     expect(old.status).toBe(200);
     expect(env.storage!.objects.size).toBe(before - 1);
-    const w = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0]!;
+    const w = await wsDoc();
     expect(w.storageBytesUsed).toBe(v2.bytes!.length);
   });
 
   it('limita a 50 versões por documento', async () => {
     const d = await newDoc();
-    const rows = Array.from({ length: 49 }, (_, i) => ({
-      id: crypto.randomUUID(),
-      documentId: d.documentId,
-      workspaceId: owner.workspaceId,
-      versionNumber: i + 2,
-      createdBy: owner.userId,
-      storageKey: `k${i}`,
-      sizeBytes: 1,
-      mime: 'application/pdf',
-      sha256: 'f'.repeat(64),
-    }));
-    await env.db.insert(schema.documentVersions).values(rows);
+    // O contador de versões do documento chegou a 50 (o limite é conferido na criação do upload).
+    await env.fs.update(`workspaces/${owner.workspaceId}/documents/${d.documentId}`, {
+      versionCount: 50,
+    });
     const res = await upload(owner.client, owner.workspaceId, { documentId: d.documentId });
     expect(res.created.status).toBe(429);
     expect(res.created.json.error.code).toBe('QUOTA_EXCEEDED');
@@ -572,18 +548,13 @@ describe('detalhe, download, renomear/mover e exclusão', () => {
     expect(res.status).toBe(200);
     expect(res.json.storageCleaned).toBe(true);
     expect(env.storage!.objects.size).toBe(0);
-    expect(await env.db.select().from(schema.documents)).toHaveLength(0);
-    expect(await env.db.select().from(schema.documentVersions)).toHaveLength(0);
-    expect(await env.db.select().from(schema.documentPages)).toHaveLength(0);
-    expect(await env.db.select().from(schema.documentHashes)).toHaveLength(0);
+    expect(await count('documents')).toBe(0);
+    expect(await env.fs.count('versions', undefined, true)).toBe(0);
+    expect(await pageDocs()).toHaveLength(0);
+    expect(await count('hashes')).toBe(0);
     expect((await owner.client.get(`${ws()}/search?q=sumir`)).json.results).toEqual([]);
-    // O índice é uma coluna gerada da própria linha: sem páginas não há resíduo de busca.
-    const w = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0]!;
+    // O índice de busca vive nas próprias páginas: sem páginas não há resíduo.
+    const w = await wsDoc();
     expect(w).toMatchObject({ storageBytesUsed: 0, documentCount: 0, textCharsUsed: 0 });
     expect((await owner.client.get(`${ws()}/documents/${d.documentId}`)).status).toBe(404);
   });
@@ -596,49 +567,39 @@ describe('detalhe, download, renomear/mover e exclusão', () => {
       `/api/workspaces/${other.workspaceId}/documents/${d.documentId}`,
     );
     expect(res.status).toBe(404);
-    expect(await env.db.select().from(schema.documents)).toHaveLength(1);
+    expect(await count('documents')).toBe(1);
   });
 });
 
-describe('busca alternativa (LIKE)', () => {
-  it('encontra termos e monta trecho destacado', async () => {
+describe('índice de busca próprio', () => {
+  it('encontra termos (último por prefixo) e monta trecho destacado', async () => {
     const d = await newDoc();
     await extract(d, [{ pageNumber: 1, text: 'O prazo de entrega é de 30 dias corridos.' }]);
-    const hits = await searchLike(env.db, {
-      workspaceId: owner.workspaceId,
-      q: 'prazo entrega',
-      limit: 10,
-      offset: 0,
-    });
-    expect(hits).toHaveLength(1);
-    expect(hits[0]!.snippet).toContain(`${SNIPPET_OPEN}prazo${SNIPPET_CLOSE}`);
-    expect(hits[0]!.snippet).toContain(`${SNIPPET_OPEN}entrega${SNIPPET_CLOSE}`);
+    const res = await owner.client.get(`${ws()}/search?q=${encodeURIComponent('prazo entre')}`);
+    expect(res.status).toBe(200);
+    expect(res.json.mode).toBe('fts');
+    expect(res.json.results).toHaveLength(1);
+    expect(res.json.results[0].snippet).toContain(`${SNIPPET_OPEN}prazo${SNIPPET_CLOSE}`);
+    expect(res.json.results[0].snippet).toContain(`${SNIPPET_OPEN}entrega${SNIPPET_CLOSE}`);
   });
 
-  it('curingas do LIKE digitados pelo usuário não casam com tudo', async () => {
+  it('curingas e consulta sem termos válidos são 400; termo ausente não casa', async () => {
     const d = await newDoc();
     await extract(d, [{ pageNumber: 1, text: 'desconto de 50% sobre o total geral' }]);
-    const wild = await searchLike(env.db, {
-      workspaceId: owner.workspaceId,
-      q: '%%',
-      limit: 5,
-      offset: 0,
-    });
-    expect(wild).toHaveLength(0);
-    const ok = await searchLike(env.db, {
-      workspaceId: owner.workspaceId,
-      q: '50 sobre',
-      limit: 5,
-      offset: 0,
-    });
-    expect(ok).toHaveLength(1);
-    const miss = await searchLike(env.db, {
-      workspaceId: owner.workspaceId,
-      q: 'zzz',
-      limit: 5,
-      offset: 0,
-    });
-    expect(miss).toHaveLength(0);
+    expect((await owner.client.get(`${ws()}/search?q=${encodeURIComponent('%%')}`)).status).toBe(
+      400,
+    );
+    const ok = await owner.client.get(`${ws()}/search?q=${encodeURIComponent('50 sobre')}`);
+    expect(ok.json.results).toHaveLength(1);
+    expect((await owner.client.get(`${ws()}/search?q=zzz`)).json.results).toEqual([]);
+  });
+
+  it('chaves: prefixos de 3 a 6 letras, sem acento; termos anteriores exigem palavra inteira', () => {
+    const keys = searchKeys('Rescisão do contrato');
+    expect(keys).toEqual(expect.arrayContaining(['res', 'resc', 'resci', 'rescis', 'do', 'con']));
+    expect(scorePage('rescisão do contrato', ['rescisao', 'cont'])).toBeGreaterThan(0);
+    expect(scorePage('rescisão do contrato', ['resc', 'cont'])).toBe(0);
+    expect(scorePage('rescisão do contrato', ['rescisao', 'xyz'])).toBe(0);
   });
 
   it('buildSnippet reticencia e limita o tamanho', () => {

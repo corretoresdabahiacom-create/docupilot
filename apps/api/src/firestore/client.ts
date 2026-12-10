@@ -203,8 +203,12 @@ export class Firestore {
     });
   }
 
-  /** Contagem no servidor (agregação): custa ~1 leitura por 1000 entradas de índice, não 1 por documento. */
-  async count(collectionPath: string, where?: Query['where'], group = false): Promise<number> {
+  private async aggregate(
+    collectionPath: string,
+    agg: Record<string, unknown>,
+    where?: Query['where'],
+    group = false,
+  ): Promise<Record<string, FsValue> | undefined> {
     const segs = collectionPath.split('/');
     if (segs.length % 2 !== 1)
       throw new TypeError(`caminho de coleção inválido: ${collectionPath}`);
@@ -226,13 +230,29 @@ export class Firestore {
                   ? { where: { compositeFilter: { op: 'AND', filters } } }
                   : {}),
             },
-            aggregations: [{ alias: 'n', count: {} }],
+            aggregations: [{ alias: 'n', ...agg }],
           },
         },
       },
     );
-    const v = rows[0]?.result?.aggregateFields?.n as { integerValue?: string } | undefined;
-    return Number(v?.integerValue ?? 0);
+    return rows[0]?.result?.aggregateFields;
+  }
+
+  /** Contagem no servidor (agregação): custa ~1 leitura por 1000 entradas de índice, não 1 por documento. */
+  async count(collectionPath: string, where?: Query['where'], group = false): Promise<number> {
+    const f = await this.aggregate(collectionPath, { count: {} }, where, group);
+    return Number((f?.n as { integerValue?: string } | undefined)?.integerValue ?? 0);
+  }
+
+  /** Soma de um campo numérico no servidor (agregação). */
+  async sum(collectionPath: string, fieldName: string, where?: Query['where']): Promise<number> {
+    const f = await this.aggregate(
+      collectionPath,
+      { sum: { field: { fieldPath: field(fieldName) } } },
+      where,
+    );
+    const v = f?.n as { integerValue?: string; doubleValue?: number } | undefined;
+    return Number(v?.integerValue ?? v?.doubleValue ?? 0);
   }
 
   async query(
@@ -305,6 +325,15 @@ export class Firestore {
           query: (c, q) => this.query(c, q, transaction),
           write: (w) => void writes.push(w),
         });
+        if (writes.length === 0) {
+          // Sem escritas não há o que gravar, mas a transação precisa ser encerrada: senão ela
+          // segura os bloqueios de leitura até expirar e trava quem tenta gravar nesses documentos.
+          await this.call(`${this.base}/${this.db}/documents:rollback`, {
+            method: 'POST',
+            body: { transaction },
+          }).catch(() => undefined);
+          return result;
+        }
         await this.commit(writes, transaction);
         return result;
       } catch (e) {

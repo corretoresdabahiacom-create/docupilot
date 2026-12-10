@@ -1,67 +1,63 @@
-import { eq, inArray, sql } from 'drizzle-orm';
-import { runBatch } from './db/batch';
+import type { Firestore, Write } from './firestore/client';
+import { auditWrite } from './store/identity';
 import {
-  documentHashes,
-  documentMetadata,
-  documentPages,
-  documents,
-  documentVersions,
-  workspaces,
-} from './db/schema';
-import { auditEntry } from './http';
+  deleteWhere,
+  docPath,
+  fieldsPath,
+  findingsPath,
+  hashesPath,
+  listVersions,
+  memberBytes,
+  pagesPath,
+  versionPath,
+  wsCounters,
+} from './store/documents';
 import type { StorageProvider } from './storage/types';
-import type { Db } from './types';
 
 /**
  * Exclusão completa de um documento (banco e objetos), usada pela rota do usuário e pela
- * moderação. Ordem importa: o texto é descontado e as páginas removidas antes do documento.
- * Banco primeiro, objetos depois: falha na limpeza deixa objetos órfãos (custo), nunca documentos
- * apontando para arquivos inexistentes.
+ * moderação. Primeiro um lote atômico tira o documento, as versões, os hashes e ajusta os
+ * contadores; só depois o texto das páginas e os campos extraídos (volume maior, em lotes) e os
+ * objetos. Falha na limpeza deixa lixo invisível (custo), nunca documentos sem arquivo.
  */
 export async function deleteDocumentCascade(
-  db: Db,
+  fs: Firestore,
   storage: StorageProvider | null,
   doc: { id: string; workspaceId: string },
   audit: { userId: string; action: string; meta?: Record<string, string | number | boolean> },
 ): Promise<{ storageCleaned: boolean }> {
-  const versions = await db
-    .select({
-      id: documentVersions.id,
-      storageKey: documentVersions.storageKey,
-      sizeBytes: documentVersions.sizeBytes,
-    })
-    .from(documentVersions)
-    .where(eq(documentVersions.documentId, doc.id));
+  const ws = doc.workspaceId;
+  const versions = await listVersions(fs, ws, doc.id);
   const bytes = versions.reduce((n, v) => n + v.sizeBytes, 0);
+  const chars = versions.reduce((n, v) => n + v.charsStored, 0);
+  const perMember = new Map<string, number>();
+  for (const v of versions)
+    perMember.set(v.createdBy, (perMember.get(v.createdBy) ?? 0) + v.sizeBytes);
 
-  await runBatch(db, [
-    db
-      .update(workspaces)
-      .set({
-        storageBytesUsed: sql`greatest(0, ${workspaces.storageBytesUsed} - ${bytes})`,
-        documentCount: sql`greatest(0, ${workspaces.documentCount} - 1)`,
-        textCharsUsed: sql`greatest(0, ${workspaces.textCharsUsed} - coalesce((select sum(char_count) from document_pages where document_id = ${doc.id}), 0))`,
-      })
-      .where(eq(workspaces.id, doc.workspaceId)),
-    db.delete(documentPages).where(eq(documentPages.documentId, doc.id)),
-    db.delete(documentHashes).where(
-      inArray(
-        documentHashes.documentVersionId,
-        versions.map((v) => v.id),
-      ),
-    ),
-    db.delete(documentMetadata).where(eq(documentMetadata.documentId, doc.id)),
-    db.delete(documentVersions).where(eq(documentVersions.documentId, doc.id)),
-    db.delete(documents).where(eq(documents.id, doc.id)),
-    auditEntry(db, {
+  const writes: Write[] = [
+    ...versions.flatMap((v): Write[] => [
+      { op: 'delete', path: versionPath(ws, doc.id, v.id) },
+      { op: 'delete', path: `${hashesPath(ws)}/${v.id}` },
+    ]),
+    { op: 'delete', path: docPath(ws, doc.id) },
+    ...wsCounters(ws, { storageBytesUsed: -bytes, documentCount: -1, textCharsUsed: -chars }),
+    ...[...perMember].flatMap(([uid, n]) => memberBytes(ws, uid, -n)),
+    auditWrite({
       userId: audit.userId,
-      workspaceId: doc.workspaceId,
+      workspaceId: ws,
       action: audit.action,
       targetType: 'document',
       targetId: doc.id,
       meta: { versions: versions.length, bytes, ...audit.meta },
     }),
-  ]);
+  ];
+  await fs.commit(writes);
+
+  for (const v of versions) {
+    await deleteWhere(fs, pagesPath(ws), [{ field: 'versionId', op: '==', value: v.id }]);
+  }
+  await deleteWhere(fs, fieldsPath(ws, doc.id), []);
+  await deleteWhere(fs, findingsPath(ws, doc.id), []);
 
   let storageCleaned = true;
   if (storage && versions.length > 0) {

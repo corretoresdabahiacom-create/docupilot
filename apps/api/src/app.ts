@@ -35,7 +35,8 @@ export function createApp(deps: AppDeps) {
         {
           error: {
             code: 'SERVICE_NOT_CONFIGURED',
-            message: 'O banco de dados ainda não foi configurado (DATABASE_URL).',
+            message:
+              'O banco de dados (Firestore) ainda não foi configurado (FIREBASE_PROJECT_ID / FIREBASE_SERVICE_ACCOUNT).',
           },
         },
         503,

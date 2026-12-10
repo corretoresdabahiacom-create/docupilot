@@ -1,18 +1,12 @@
-import { PGlite } from '@electric-sql/pglite';
-import { drizzle } from 'drizzle-orm/pglite';
-import { migrate } from 'drizzle-orm/pglite/migrator';
-import { eq } from 'drizzle-orm';
 import { createApp } from '../app';
-import * as schema from '../db/schema';
 import { emulatorTokenProvider } from '../firestore/auth';
 import { Firestore } from '../firestore/client';
 import { membershipPath, wsMemberPath } from '../store/identity';
 import { MemoryStorage } from '../storage/memory';
-import type { AppConfig, Db } from '../types';
+import type { AppConfig } from '../types';
 
 export interface TestEnv {
   app: ReturnType<typeof createApp>;
-  db: Db;
   fs: Firestore;
   storage: MemoryStorage | null;
   config: AppConfig;
@@ -21,12 +15,6 @@ export interface TestEnv {
 export async function createTestEnv(
   opts: { storage?: boolean; config?: Partial<AppConfig> } = {},
 ): Promise<TestEnv> {
-  // Postgres de verdade (WASM) em memória: mesmas migrations que vão para o Supabase.
-  const client = new PGlite();
-  const db = drizzle(client, { schema }) as unknown as Db;
-  await migrate(db as unknown as Parameters<typeof migrate>[0], {
-    migrationsFolder: new URL('../../migrations', import.meta.url).pathname,
-  });
   // Firestore: um projeto do emulador por teste (isolamento total, sem limpeza). Exige o emulador
   // de pé (`pnpm test` já o inicia); sem ele, falha com instrução clara.
   const host = process.env.FIRESTORE_EMULATOR_HOST;
@@ -47,7 +35,7 @@ export async function createTestEnv(
     pbkdf2Iterations: 1000,
     ...opts.config,
   };
-  return { app: createApp({ db, fs, storage, config }), db, fs, storage, config };
+  return { app: createApp({ fs, storage, config }), fs, storage, config };
 }
 
 /** Cliente de teste com jar de cookies. */
@@ -100,81 +88,7 @@ export async function registerUser(env: TestEnv, email: string, name = 'Teste') 
     throw new Error(`register failed: ${res.status} ${JSON.stringify(res.json)}`);
   const userId = res.json.user.id as string;
   const workspaceId = res.json.workspaceId as string;
-  await mirrorToLegacy(env, { userId, workspaceId, email, name });
   return { client, userId, workspaceId };
-}
-
-/**
- * TRANSITÓRIO (Fase 9): as rotas ainda não migradas leem usuários/workspaces do Postgres. Replica
- * aqui, só nos testes, o que o cadastro gravou no Firestore. Some quando a última rota migrar.
- */
-async function mirrorToLegacy(
-  env: TestEnv,
-  a: { userId: string; workspaceId: string; email: string; name: string },
-) {
-  const ws = await env.fs.get(`workspaces/${a.workspaceId}`);
-  const orgId = ws!.organizationId as string;
-  await env.db
-    .insert(schema.users)
-    .values({ id: a.userId, email: a.email, passwordHash: 'espelho' });
-  await env.db.insert(schema.userProfiles).values({ userId: a.userId, displayName: a.name });
-  await env.db
-    .insert(schema.organizations)
-    .values({ id: orgId, name: a.name, kind: 'personal', ownerUserId: a.userId });
-  await env.db
-    .insert(schema.organizationMembers)
-    .values({ organizationId: orgId, userId: a.userId, role: 'owner' });
-  await env.db
-    .insert(schema.workspaces)
-    .values({ id: a.workspaceId, organizationId: orgId, name: 'Pessoal', isPersonal: true });
-  await env.db
-    .insert(schema.workspaceMembers)
-    .values({ workspaceId: a.workspaceId, userId: a.userId, role: 'owner' });
-}
-
-/**
- * TRANSITÓRIO (Fase 9): replica no PGlite uma empresa/workspace e seus membros (que as rotas de
- * equipe gravam só no Firestore) para as rotas ainda não migradas. Idempotente.
- */
-export async function syncWorkspaceToLegacy(env: TestEnv, workspaceId: string) {
-  const ws = await env.fs.get(`workspaces/${workspaceId}`);
-  if (!ws) return;
-  const orgId = ws.organizationId as string;
-  const org = await env.fs.get(`organizations/${orgId}`);
-  const members = await env.fs.query(`workspaces/${workspaceId}/members`);
-  await env.db
-    .insert(schema.organizations)
-    .values({
-      id: orgId,
-      name: org!.name as string,
-      kind: org!.kind as string,
-      ownerUserId: org!.ownerUserId as string,
-    })
-    .onConflictDoNothing();
-  await env.db
-    .insert(schema.workspaces)
-    .values({
-      id: workspaceId,
-      organizationId: orgId,
-      name: ws.name as string,
-      isPersonal: ws.isPersonal === true,
-    })
-    .onConflictDoNothing();
-  for (const m of members) {
-    const role = m.data.role as string;
-    const quotaBytes = (m.data.quotaBytes as number | null) ?? null;
-    await env.db
-      .insert(schema.organizationMembers)
-      .values({ organizationId: orgId, userId: m.id, role })
-      .onConflictDoNothing();
-    await env.db
-      .insert(schema.workspaceMembers)
-      .values({ workspaceId, userId: m.id, role, quotaBytes })
-      .onConflictDoUpdate({
-        target: [schema.workspaceMembers.workspaceId, schema.workspaceMembers.userId],
-        set: { role, quotaBytes },
-      });
-  }
 }
 
 export async function addMember(env: TestEnv, workspaceId: string, userId: string, role: string) {
@@ -197,7 +111,6 @@ export async function addMember(env: TestEnv, workspaceId: string, userId: strin
       },
     },
   ]);
-  await env.db.insert(schema.workspaceMembers).values({ workspaceId, userId, role });
 }
 
 /** Sobrescreve uma quota (`quota.<nome>`) como o painel admin faz. */
@@ -216,4 +129,9 @@ export const pdfBytes = (n = 200) => {
   b.set(new TextEncoder().encode('%PDF-1.7\n'));
   return b;
 };
-export { eq, schema };
+
+/** Ações registradas na auditoria (coleção `auditLogs`). */
+export async function auditActions(env: TestEnv): Promise<string[]> {
+  const rows = await env.fs.query('auditLogs', { limit: 1000 });
+  return rows.map((r) => r.data.action as string);
+}

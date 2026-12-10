@@ -3,7 +3,6 @@
  * máximo um documento criado. Nada sai do DocuPilot: sem e-mail, webhook, assinatura ou protocolo.
  * Erro inesperado (ex.: banco) vira `RetryableError`; falha de regra vira `fail` e não é repetida.
  */
-import { and, count, eq, inArray } from 'drizzle-orm';
 import {
   applyValues,
   compareFieldSets,
@@ -15,9 +14,9 @@ import {
   type StepExecutor,
 } from '@docupilot/shared';
 import { MAX_GENERATED_PER_WORKSPACE } from '../routes/generated';
-import { documents, documentTasks, extractedFields, generatedDocuments } from '../db/schema';
+import type { Firestore } from '../firestore/client';
+import { fieldsPath, findingsPath, getDocument } from '../store/documents';
 import { AppError } from '../errors';
-import type { Db } from '../types';
 
 export type Inputs = { primary?: string; secondary?: string };
 const MAX_FIELDS_PER_DOC = 300;
@@ -31,12 +30,12 @@ interface Ctx {
 }
 
 export function makeExecutor(opts: {
-  db: Db;
+  fs: Firestore;
   workspaceId: string;
   userId: string;
   inputs: Inputs;
 }): StepExecutor {
-  const { db, workspaceId, userId, inputs } = opts;
+  const { fs, workspaceId, userId, inputs } = opts;
 
   return async (step, rawCtx) => {
     const ctx = rawCtx as Ctx;
@@ -46,44 +45,27 @@ export function makeExecutor(opts: {
           const which = (step.config as { input: 'primary' | 'secondary' }).input;
           const documentId = inputs[which];
           if (!documentId) return { kind: 'fail', error: `entrada "${which}" não informada` };
-          const doc = (
-            await db
-              .select()
-              .from(documents)
-              .where(and(eq(documents.id, documentId), eq(documents.workspaceId, workspaceId)))
-              .limit(1)
-          )[0];
+          const doc = await getDocument(fs, workspaceId, documentId);
           if (!doc)
             return { kind: 'fail', error: `documento da entrada "${which}" não encontrado` };
-          const tasks = await db
-            .select()
-            .from(documentTasks)
-            .where(
-              and(
-                eq(documentTasks.documentId, doc.id),
-                inArray(documentTasks.kind, ['analysis', 'inconsistency']),
-              ),
-            );
-          const meta = tasks.find((t) => t.kind === 'analysis');
-          const versionId = meta?.payload
-            ? (JSON.parse(meta.payload) as { versionId?: string }).versionId
-            : null;
-          if (!meta || versionId !== doc.currentVersionId) {
+          const analysis = doc.analysis as { versionId?: string; runId?: string } | null;
+          if (!analysis?.runId || analysis.versionId !== doc.currentVersionId) {
             return {
               kind: 'fail',
               error: `o documento da entrada "${which}" não tem análise atualizada; analise-o antes`,
             };
           }
-          const rows = await db
-            .select({
-              fieldType: extractedFields.fieldType,
-              normalizedValue: extractedFields.normalizedValue,
-              label: extractedFields.label,
-            })
-            .from(extractedFields)
-            .where(eq(extractedFields.documentId, doc.id))
-            .limit(MAX_FIELDS_PER_DOC);
-          const inconsistencies = tasks.filter((t) => t.kind === 'inconsistency').length;
+          const where = [{ field: 'runId', op: '==' as const, value: analysis.runId }];
+          const fieldDocs = await fs.query(fieldsPath(workspaceId, doc.id), {
+            where,
+            limit: MAX_FIELDS_PER_DOC,
+          });
+          const rows = fieldDocs.map((r) => ({
+            fieldType: r.data.fieldType as string,
+            normalizedValue: r.data.normalizedValue as string,
+            label: (r.data.label as string | null) ?? null,
+          }));
+          const inconsistencies = await fs.count(findingsPath(workspaceId, doc.id), where);
           return {
             kind: 'done',
             result: { input: which, fields: rows.length, inconsistencies },
@@ -130,20 +112,20 @@ export function makeExecutor(opts: {
             if (pick.value === null) unresolved.push({ placeholder: ph, reason: pick.reason });
             else values[ph] = pick.value;
           }
-          const total = await db
-            .select({ n: count() })
-            .from(generatedDocuments)
-            .where(eq(generatedDocuments.workspaceId, workspaceId));
-          if ((total[0]?.n ?? 0) >= MAX_GENERATED_PER_WORKSPACE) {
+          if (
+            (await fs.count(`workspaces/${workspaceId}/generated`)) >= MAX_GENERATED_PER_WORKSPACE
+          ) {
             return { kind: 'fail', error: 'limite de documentos criados atingido' };
           }
           const id = crypto.randomUUID();
-          await db.insert(generatedDocuments).values({
-            id,
-            workspaceId,
+          const now = Date.now();
+          await fs.create(`workspaces/${workspaceId}/generated/${id}`, {
             title: cfg.title,
             content: JSON.stringify(applyValues(tpl.doc, values)),
+            version: 1,
             createdBy: userId,
+            createdAt: now,
+            updatedAt: now,
           });
           return {
             kind: 'done',

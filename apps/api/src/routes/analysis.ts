@@ -2,8 +2,11 @@
  * Análise estruturada (Fase 3). O navegador extrai (D1/D12); aqui o servidor RECONFERE cada campo
  * contra o texto armazenado: o `raw_value` precisa estar exatamente no intervalo informado e o
  * padrão precisa reproduzi-lo. Valor normalizado, confiança e origem são regenerados no servidor.
+ *
+ * Firestore (Fase 9): o resumo da análise fica em `documents/{id}.analysis` (com `runId`); campos e
+ * inconsistências ficam em subcoleções marcadas com o `runId`. A troca é o commit atômico do
+ * ponteiro; a limpeza da execução anterior é best-effort (dados órfãos nunca são lidos).
  */
-import { and, eq, inArray, ne, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   annexKeyFromFileName,
@@ -24,32 +27,33 @@ import {
   type Finding,
   type Lang,
 } from '@docupilot/shared';
-import { runBatch } from '../db/batch';
-import {
-  documentHashes,
-  documentMetadata,
-  documentPages,
-  documents,
-  documentTasks,
-  extractedFields,
-  extractionSources,
-  usageRecords,
-} from '../db/schema';
+import type { Write } from '../firestore/client';
 import { getFolderAccess, loadAccessibleDocument } from '../access';
 import { AppError } from '../errors';
-import { auditEntry, parseBody } from '../http';
+import { requireFirestore } from '../firestoreDeps';
+import { parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
 import { requireWorkspacePermission } from '../middleware/workspace';
 import { loadQuotas } from '../quotas';
+import {
+  deleteWhere,
+  docPath,
+  fieldsPath,
+  findingsPath,
+  hashesPath,
+  listDocuments,
+  pagesPath,
+  usageAmount,
+  usageIncrement,
+} from '../store/documents';
+import { auditWrite } from '../store/identity';
 import type { AppVariables } from '../types';
 
 export const analysisRoutes = new Hono<{ Variables: AppVariables }>();
 analysisRoutes.use('*', requireAuth);
 
-const monthPeriod = () => new Date().toISOString().slice(0, 7);
-/** Lotes de inserção (Postgres aceita até 65.535 parâmetros por instrução; mantemos folga). */
-const JSON_CHUNK = 200;
 const MAX_FINDINGS = 50;
+const WRITE_CHUNK = 400;
 
 /** Trecho de ~60 caracteres para cada lado, com o valor marcado. Sempre gerado no servidor. */
 export function snippetAround(text: string, start: number, end: number): string {
@@ -79,7 +83,7 @@ analysisRoutes.post(
   '/:workspaceId/documents/:documentId/analysis',
   requireWorkspacePermission('edit'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const user = c.get('user');
     const input = await parseBody(c, analysisSchema);
@@ -89,21 +93,9 @@ analysisRoutes.post(
     }
     const versionId = doc.currentVersionId;
 
-    const quotas = await loadQuotas(c.get('deps').fs);
-    const used = (
-      await db
-        .select({ amount: usageRecords.amount })
-        .from(usageRecords)
-        .where(
-          and(
-            eq(usageRecords.workspaceId, workspaceId),
-            eq(usageRecords.metric, 'analyses'),
-            eq(usageRecords.period, monthPeriod()),
-          ),
-        )
-        .limit(1)
-    )[0]?.amount;
-    if ((used ?? 0) >= quotas.analysesPerMonth) {
+    const quotas = await loadQuotas(fs);
+    const used = await usageAmount(fs, workspaceId, 'analyses');
+    if (used >= quotas.analysesPerMonth) {
       throw new AppError('QUOTA_EXCEEDED', 429, 'Limite mensal de análises atingido.', {
         limit: quotas.analysesPerMonth,
       });
@@ -117,14 +109,15 @@ analysisRoutes.post(
       ]),
     ];
     const pageText = new Map<number, string>();
-    for (const part of chunk(pageNumbers, 60)) {
-      const rows = await db
-        .select({ pageNumber: documentPages.pageNumber, text: documentPages.text })
-        .from(documentPages)
-        .where(
-          and(eq(documentPages.versionId, versionId), inArray(documentPages.pageNumber, part)),
-        );
-      for (const r of rows) pageText.set(r.pageNumber, r.text);
+    for (const part of chunk(pageNumbers, 30)) {
+      const rows = await fs.query(pagesPath(workspaceId), {
+        where: [
+          { field: 'versionId', op: '==', value: versionId },
+          { field: 'pageNumber', op: 'in', value: part },
+        ],
+        limit: 30,
+      });
+      for (const r of rows) pageText.set(r.data.pageNumber as number, r.data.text as string);
     }
 
     // 1) campos: reconferência
@@ -230,10 +223,7 @@ analysisRoutes.post(
       }
     }
     if (annexMentions.size > 0) {
-      const names = await db
-        .select({ id: documents.id, name: documents.name })
-        .from(documents)
-        .where(eq(documents.workspaceId, workspaceId));
+      const names = await listDocuments(fs, workspaceId);
       const have = new Set<string>();
       for (const d of names) {
         const k = annexKeyFromFileName(d.name);
@@ -260,144 +250,101 @@ analysisRoutes.post(
       findings.push(toStored(fd, 'client', pageText));
     const storedFindings = findings.slice(0, MAX_FINDINGS);
 
-    // 3) escrita atômica
+    // 3) escrita: nova execução (runId) primeiro; depois o ponteiro, atomicamente
     const now = Date.now();
-    const fieldRows = [...groups.values()].map((g) => ({
-      id: g.id,
-      t: g.first.field_type,
-      r: g.first.raw_value,
-      n: g.first.normalized_value,
-      l: g.first.label ?? null,
-      p: g.first.pattern_id,
-      c: g.first.confidence,
-      k: g.first.source_kind,
+    const runId = crypto.randomUUID();
+    const fieldWrites: Write[] = [...groups.values()].map((g, i) => ({
+      op: 'create' as const,
+      path: `${fieldsPath(workspaceId, doc.id)}/${runId}__${String(i).padStart(5, '0')}`,
+      data: {
+        runId,
+        fieldType: g.first.field_type,
+        rawValue: g.first.raw_value,
+        normalizedValue: g.first.normalized_value,
+        label: g.first.label ?? null,
+        patternId: g.first.pattern_id,
+        confidence: g.first.confidence,
+        sourceKind: g.first.source_kind,
+        sources: g.sources.map((s) => ({
+          pageNumber: s.f.page_number,
+          start: s.f.text_span_start,
+          end: s.f.text_span_end,
+          snippet: s.snippet,
+        })),
+        createdAt: now,
+      },
     }));
-    const sourceRows = [...groups.values()].flatMap((g) =>
-      g.sources.map((s) => ({
-        id: crypto.randomUUID(),
-        f: g.id,
-        pg: s.f.page_number,
-        a: s.f.text_span_start,
-        b: s.f.text_span_end,
-        sn: s.snippet,
-        p: s.f.pattern_id,
-        c: s.f.confidence,
-      })),
+    const findingWrites: Write[] = storedFindings.map((fd, i) => ({
+      op: 'create' as const,
+      path: `${findingsPath(workspaceId, doc.id)}/${runId}__${String(i).padStart(3, '0')}`,
+      data: { runId, ...fd, createdAt: now },
+    }));
+    const sourcesCount = fieldWrites.reduce(
+      (n, w) => n + (w.op === 'create' ? (w.data.sources as unknown[]).length : 0),
+      0,
     );
     const meta = {
       versionId,
       language: input.language,
       analyzedAt: now,
-      fields: fieldRows.length,
+      fields: fieldWrites.length,
       occurrences: verified.length,
-      sources: sourceRows.length,
+      sources: sourcesCount,
       rejected,
       truncated: input.truncated ?? { fields: 0, candidates: 0 },
       hasSimhash: Boolean(input.simhash),
     };
-    const taskRows = [
-      { id: crypto.randomUUID(), k: 'analysis', p: JSON.stringify(meta) },
-      ...storedFindings.map((fd) => ({
-        id: crypto.randomUUID(),
-        k: 'inconsistency',
-        p: JSON.stringify(fd),
-      })),
-    ];
-
-    const queries: unknown[] = [
-      db.delete(extractionSources).where(eq(extractionSources.documentId, doc.id)),
-      db.delete(extractedFields).where(eq(extractedFields.documentId, doc.id)),
-      db
-        .delete(documentTasks)
-        .where(
-          and(
-            eq(documentTasks.documentId, doc.id),
-            inArray(documentTasks.kind, ['analysis', 'inconsistency']),
-          ),
-        ),
-    ];
-    for (const part of chunk(fieldRows, JSON_CHUNK)) {
-      queries.push(
-        db.insert(extractedFields).values(
-          part.map((r) => ({
-            id: r.id,
-            documentId: doc.id,
-            workspaceId,
-            fieldType: r.t,
-            rawValue: r.r,
-            normalizedValue: r.n,
-            label: r.l,
-            patternId: r.p,
-            confidence: r.c,
-            sourceKind: r.k,
-            createdAt: now,
-          })),
-        ),
-      );
+    for (const part of chunk([...fieldWrites, ...findingWrites], WRITE_CHUNK)) {
+      await fs.commit(part);
     }
-    for (const part of chunk(sourceRows, JSON_CHUNK)) {
-      queries.push(
-        db.insert(extractionSources).values(
-          part.map((r) => ({
-            id: r.id,
-            extractedFieldId: r.f,
-            documentId: doc.id,
-            pageNumber: r.pg,
-            textSpanStart: r.a,
-            textSpanEnd: r.b,
-            snippet: r.sn,
-            patternId: r.p,
-            confidence: r.c,
-          })),
-        ),
-      );
+    const previousRun = (doc.analysis?.runId as string | undefined) ?? null;
+    await fs.commit([
+      {
+        op: 'update',
+        path: docPath(workspaceId, doc.id),
+        data: {
+          analysis: { ...meta, runId },
+          simhash: input.simhash ?? null,
+          ...(doc.metadata
+            ? {
+                metadata: {
+                  ...doc.metadata,
+                  language: input.language === 'und' ? null : input.language,
+                },
+              }
+            : {}),
+        },
+      },
+      {
+        op: 'update',
+        path: `${hashesPath(workspaceId)}/${versionId}`,
+        data: { simhash: input.simhash ?? null },
+      },
+      usageIncrement(workspaceId, 'analyses'),
+      auditWrite(
+        {
+          userId: user.id,
+          workspaceId,
+          action: 'analysis.saved',
+          targetType: 'document',
+          targetId: doc.id,
+          meta: { fields: fieldWrites.length, findings: storedFindings.length, rejected },
+        },
+        now,
+      ),
+    ]);
+    // limpeza best-effort da execução anterior (nunca é lida: o ponteiro mudou)
+    if (previousRun) {
+      const where = [{ field: 'runId', op: '==' as const, value: previousRun }];
+      await Promise.allSettled([
+        deleteWhere(fs, fieldsPath(workspaceId, doc.id), where),
+        deleteWhere(fs, findingsPath(workspaceId, doc.id), where),
+      ]);
     }
-    for (const part of chunk(taskRows, JSON_CHUNK)) {
-      queries.push(
-        db.insert(documentTasks).values(
-          part.map((r) => ({
-            id: r.id,
-            documentId: doc.id,
-            workspaceId,
-            kind: r.k,
-            status: 'open',
-            payload: r.p,
-            createdAt: now,
-            updatedAt: now,
-          })),
-        ),
-      );
-    }
-    queries.push(
-      db
-        .update(documentHashes)
-        .set({ simhash: input.simhash ?? null })
-        .where(eq(documentHashes.documentVersionId, versionId)),
-      db
-        .update(documentMetadata)
-        .set({ language: input.language === 'und' ? null : input.language, updatedAt: now })
-        .where(eq(documentMetadata.documentId, doc.id)),
-      db
-        .insert(usageRecords)
-        .values({ workspaceId, metric: 'analyses', period: monthPeriod(), amount: 1 })
-        .onConflictDoUpdate({
-          target: [usageRecords.workspaceId, usageRecords.metric, usageRecords.period],
-          set: { amount: sql`${usageRecords.amount} + 1` },
-        }),
-      auditEntry(db, {
-        userId: user.id,
-        workspaceId,
-        action: 'analysis.saved',
-        targetType: 'document',
-        targetId: doc.id,
-        meta: { fields: fieldRows.length, findings: storedFindings.length, rejected },
-      }),
-    );
-    await runBatch(db, queries);
 
     return c.json({
       analysis: meta,
-      fields: fieldRows.length,
+      fields: fieldWrites.length,
       inconsistencies: storedFindings.length,
       rejected,
     });
@@ -410,110 +357,81 @@ analysisRoutes.get(
   '/:workspaceId/documents/:documentId/analysis',
   requireWorkspacePermission('read'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const doc = await loadAccessibleDocument(c, c.req.param('documentId'));
 
-    const tasks = await db
-      .select()
-      .from(documentTasks)
-      .where(
-        and(
-          eq(documentTasks.documentId, doc.id),
-          inArray(documentTasks.kind, ['analysis', 'inconsistency']),
-        ),
-      );
-    const metaRow = tasks.find((t) => t.kind === 'analysis');
-    const meta = metaRow?.payload ? (JSON.parse(metaRow.payload) as { versionId: string }) : null;
+    const meta = doc.analysis as
+      ({ versionId: string; runId: string } & Record<string, unknown>) | null;
     const fresh = Boolean(meta && meta.versionId === doc.currentVersionId);
 
     let fields: unknown[] = [];
     let inconsistencies: unknown[] = [];
-    if (fresh) {
-      const [fieldRows, sourceRows] = await Promise.all([
-        db.select().from(extractedFields).where(eq(extractedFields.documentId, doc.id)),
-        db.select().from(extractionSources).where(eq(extractionSources.documentId, doc.id)),
+    if (fresh && meta) {
+      const where = [{ field: 'runId', op: '==' as const, value: meta.runId }];
+      const [fieldRows, findingRows] = await Promise.all([
+        fs.query(fieldsPath(workspaceId, doc.id), { where, limit: 1000 }),
+        fs.query(findingsPath(workspaceId, doc.id), { where, limit: 100 }),
       ]);
-      const byField = new Map<string, typeof sourceRows>();
-      for (const s of sourceRows) {
-        const arr = byField.get(s.extractedFieldId) ?? [];
-        arr.push(s);
-        byField.set(s.extractedFieldId, arr);
-      }
       fields = fieldRows
-        .map((f) => ({
-          id: f.id,
-          fieldType: f.fieldType,
-          rawValue: f.rawValue,
-          normalizedValue: f.normalizedValue,
-          label: f.label,
-          patternId: f.patternId,
-          confidence: f.confidence,
-          sourceKind: f.sourceKind,
-          sources: (byField.get(f.id) ?? [])
-            .sort((a, b) => a.pageNumber - b.pageNumber || a.textSpanStart - b.textSpanStart)
-            .map((s) => ({
-              pageNumber: s.pageNumber,
-              start: s.textSpanStart,
-              end: s.textSpanEnd,
-              snippet: s.snippet ?? '',
-            })),
+        .map((r) => ({
+          id: r.id.split('__')[1] ?? r.id,
+          fieldType: r.data.fieldType as string,
+          rawValue: r.data.rawValue as string,
+          normalizedValue: r.data.normalizedValue as string,
+          label: (r.data.label as string | null) ?? null,
+          patternId: r.data.patternId as string,
+          confidence: r.data.confidence as number,
+          sourceKind: r.data.sourceKind as string,
+          sources: [
+            ...((r.data.sources as Array<{
+              pageNumber: number;
+              start: number;
+              end: number;
+              snippet: string;
+            }>) ?? []),
+          ].sort((a, b) => a.pageNumber - b.pageNumber || a.start - b.start),
         }))
         .sort(
           (a, b) =>
             a.fieldType.localeCompare(b.fieldType) ||
             a.normalizedValue.localeCompare(b.normalizedValue),
         );
-      inconsistencies = tasks
-        .filter((t) => t.kind === 'inconsistency' && t.payload)
-        .map((t) => ({ id: t.id, ...(JSON.parse(t.payload as string) as StoredFinding) }));
+      inconsistencies = findingRows
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((r) => {
+          const rest: Record<string, unknown> = { ...r.data };
+          delete rest.runId;
+          delete rest.createdAt;
+          return { id: r.id, ...rest };
+        });
     }
 
     // duplicados são calculados na hora (dependem dos outros documentos do workspace)
     const exact: Array<{ documentId: string; name: string }> = [];
     const similar: Array<{ documentId: string; name: string; distance: number }> = [];
-    if (doc.currentVersionId) {
-      const mine = (
-        await db
-          .select({ sha256: documentHashes.sha256, simhash: documentHashes.simhash })
-          .from(documentHashes)
-          .where(eq(documentHashes.documentVersionId, doc.currentVersionId))
-          .limit(1)
-      )[0];
-      if (mine) {
-        const others = await db
-          .select({
-            id: documents.id,
-            name: documents.name,
-            folderId: documents.folderId,
-            status: documents.status,
-            sha256: documentHashes.sha256,
-            simhash: documentHashes.simhash,
-          })
-          .from(documents)
-          .innerJoin(
-            documentHashes,
-            eq(documentHashes.documentVersionId, documents.currentVersionId),
-          )
-          .where(and(eq(documents.workspaceId, workspaceId), ne(documents.id, doc.id)));
-        const mineComparable = canCompareSimilarity({ status: doc.status, simhash: mine.simhash });
-        const access = await getFolderAccess(c);
-        for (const o of others) {
-          // Documentos em pastas restritas que o usuário não vê não entram na comparação.
-          if (access.level(o.folderId) === 'none') continue;
-          if (isExactDuplicate(mine.sha256, o.sha256)) {
-            exact.push({ documentId: o.id, name: o.name });
-          } else if (
-            mineComparable &&
-            canCompareSimilarity({ status: o.status, simhash: o.simhash })
-          ) {
-            const distance = hammingDistance(mine.simhash as string, o.simhash as string);
-            if (distance <= SIMILAR_MAX_DISTANCE)
-              similar.push({ documentId: o.id, name: o.name, distance });
-          }
+    if (doc.currentVersionId && doc.sha256) {
+      const mine = { sha256: doc.sha256, simhash: doc.simhash };
+      const others = (await listDocuments(fs, workspaceId)).filter(
+        (o) => o.id !== doc.id && o.currentVersionId && o.sha256,
+      );
+      const mineComparable = canCompareSimilarity({ status: doc.status, simhash: mine.simhash });
+      const access = await getFolderAccess(c);
+      for (const o of others) {
+        // Documentos em pastas restritas que o usuário não vê não entram na comparação.
+        if (access.level(o.folderId) === 'none') continue;
+        if (isExactDuplicate(mine.sha256, o.sha256 as string)) {
+          exact.push({ documentId: o.id, name: o.name });
+        } else if (
+          mineComparable &&
+          canCompareSimilarity({ status: o.status, simhash: o.simhash })
+        ) {
+          const distance = hammingDistance(mine.simhash as string, o.simhash as string);
+          if (distance <= SIMILAR_MAX_DISTANCE)
+            similar.push({ documentId: o.id, name: o.name, distance });
         }
-        similar.sort((a, b) => a.distance - b.distance);
       }
+      similar.sort((a, b) => a.distance - b.distance);
     }
 
     return c.json({

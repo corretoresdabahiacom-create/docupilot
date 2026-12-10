@@ -1,4 +1,3 @@
-import { and, eq, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   MAX_VERSIONS_PER_DOCUMENT,
@@ -10,25 +9,27 @@ import {
   type Quotas,
 } from '@docupilot/shared';
 import { verifyTurnstile } from '../auth/turnstile';
-import { runBatch } from '../db/batch';
-import {
-  documentHashes,
-  documentMetadata,
-  documents,
-  documentVersions,
-  uploads,
-  workspaceMembers,
-  workspaces,
-} from '../db/schema';
 import { assertFolderAccess, getFolderAccess } from '../access';
-import { requireFirestore } from '../firestoreDeps';
-import { getFolder } from '../store/folders';
 import { AppError, notFound } from '../errors';
-import { auditEntry, clientIp, parseBody } from '../http';
+import type { Firestore, Write } from '../firestore/client';
+import { requireFirestore } from '../firestoreDeps';
+import { clientIp, parseBody } from '../http';
 import { requireAuth } from '../middleware/auth';
 import { requireWorkspacePermission } from '../middleware/workspace';
 import { loadQuotas } from '../quotas';
-import type { AppVariables, Db } from '../types';
+import {
+  docPath,
+  docsPath,
+  getDocument,
+  hashesPath,
+  memberBytes,
+  uploadPath,
+  versionPath,
+  wsCounters,
+} from '../store/documents';
+import { getFolder } from '../store/folders';
+import { auditWrite } from '../store/identity';
+import type { AppVariables } from '../types';
 
 export const uploadRoutes = new Hono<{ Variables: AppVariables }>();
 uploadRoutes.use('*', requireAuth);
@@ -44,36 +45,27 @@ const FILE_ERROR_STATUS: Record<string, number> = {
 };
 
 async function assertQuota(
-  db: Db,
+  fs: Firestore,
   quotas: Quotas,
   workspaceId: string,
   userId: string,
   size: number,
   newDocument = true,
 ): Promise<void> {
-  const ws = (
-    await db
-      .select({
-        used: workspaces.storageBytesUsed,
-        docs: workspaces.documentCount,
-        isPersonal: workspaces.isPersonal,
-      })
-      .from(workspaces)
-      .where(eq(workspaces.id, workspaceId))
-      .limit(1)
-  )[0];
+  const ws = await fs.get(`workspaces/${workspaceId}`);
   if (!ws) throw notFound();
-  const total = (
-    await db
-      .select({ total: sql<number>`coalesce(sum(${workspaces.storageBytesUsed}), 0)` })
-      .from(workspaces)
-  )[0]?.total;
+  const used = (ws.storageBytesUsed as number) ?? 0;
+  const docs = (ws.documentCount as number) ?? 0;
+  // Total da plataforma: soma no servidor (agregação), sem ler workspace por workspace.
+  const total = await fs.sum('workspaces', 'storageBytesUsed');
   const exceeded =
     size > quotas.maxFileBytes ||
-    ws.used + size > quotas.storageBytesPerWorkspace ||
-    (newDocument && ws.docs + 1 > quotas.documentsPerWorkspace) ||
-    Number(total ?? 0) + size > quotas.storageBytesGlobal;
-  if (!exceeded && !ws.isPersonal) await assertMemberQuota(db, quotas, workspaceId, userId, size);
+    used + size > quotas.storageBytesPerWorkspace ||
+    (newDocument && docs + 1 > quotas.documentsPerWorkspace) ||
+    total + size > quotas.storageBytesGlobal;
+  if (!exceeded && ws.isPersonal !== true) {
+    await assertMemberQuota(fs, quotas, workspaceId, userId, size);
+  }
   if (exceeded) {
     throw new AppError(
       size > quotas.maxFileBytes ? 'FILE_TOO_LARGE' : 'QUOTA_EXCEEDED',
@@ -84,39 +76,19 @@ async function assertQuota(
 }
 
 /**
- * Cota por membro (Fase 7), só em workspace de empresa: soma dos bytes das versões enviadas
- * pelo membro neste workspace contra o limite dele (`workspace_members.quota_bytes` ou o padrão).
+ * Cota por membro (Fase 7), só em workspace de empresa: bytes das versões enviadas pelo membro
+ * (contador `bytesUploaded` no documento do membro) contra o limite dele (`quotaBytes` ou o padrão).
  */
 async function assertMemberQuota(
-  db: Db,
+  fs: Firestore,
   quotas: Quotas,
   workspaceId: string,
   userId: string,
   size: number,
 ): Promise<void> {
-  const member = (
-    await db
-      .select({ quota: workspaceMembers.quotaBytes })
-      .from(workspaceMembers)
-      .where(
-        and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.userId, userId)),
-      )
-      .limit(1)
-  )[0];
-  const limit = member?.quota ?? quotas.storageBytesPerMember;
-  const used = Number(
-    (
-      await db
-        .select({ total: sql<number>`coalesce(sum(${documentVersions.sizeBytes}), 0)` })
-        .from(documentVersions)
-        .where(
-          and(
-            eq(documentVersions.workspaceId, workspaceId),
-            eq(documentVersions.createdBy, userId),
-          ),
-        )
-    )[0]?.total ?? 0,
-  );
+  const member = await fs.get(`workspaces/${workspaceId}/members/${userId}`);
+  const limit = (member?.quotaBytes as number | null | undefined) ?? quotas.storageBytesPerMember;
+  const used = (member?.bytesUploaded as number | undefined) ?? 0;
   if (used + size > limit) {
     throw new AppError('QUOTA_EXCEEDED', 429, 'A cota de armazenamento do membro foi excedida.', {
       scope: 'member',
@@ -126,66 +98,44 @@ async function assertMemberQuota(
 
 /** Documento do workspace que já tem versão com este SHA-256 (duplicado exato). */
 async function findDuplicate(
-  db: Db,
+  fs: Firestore,
   workspaceId: string,
   sha256: string,
   hiddenFolderIds: string[] = [],
 ) {
-  return (
-    await db
-      .select({ documentId: documentVersions.documentId, name: documents.name })
-      .from(documentHashes)
-      .innerJoin(documentVersions, eq(documentVersions.id, documentHashes.documentVersionId))
-      .innerJoin(documents, eq(documents.id, documentVersions.documentId))
-      .where(
-        and(
-          eq(documentHashes.workspaceId, workspaceId),
-          eq(documentHashes.sha256, sha256),
-          hiddenFolderIds.length > 0
-            ? or(isNull(documents.folderId), notInArray(documents.folderId, hiddenFolderIds))
-            : undefined,
-        ),
-      )
-      .limit(1)
-  )[0];
-}
-
-async function versionStats(db: Db, documentId: string) {
-  const row = (
-    await db
-      .select({
-        count: sql<number>`count(*)`,
-        max: sql<number>`coalesce(max(${documentVersions.versionNumber}), 0)`,
-      })
-      .from(documentVersions)
-      .where(eq(documentVersions.documentId, documentId))
-  )[0];
-  return { count: Number(row?.count ?? 0), max: Number(row?.max ?? 0) };
+  const hashes = await fs.query(hashesPath(workspaceId), {
+    where: [{ field: 'sha256', op: '==', value: sha256 }],
+    limit: 20,
+  });
+  for (const h of hashes) {
+    const doc = await getDocument(fs, workspaceId, h.data.documentId as string);
+    if (doc && !(doc.folderId && hiddenFolderIds.includes(doc.folderId))) {
+      return { documentId: doc.id, name: doc.name };
+    }
+  }
+  return undefined;
 }
 
 uploadRoutes.post(
   '/:workspaceId/uploads/precheck',
   requireWorkspacePermission('edit'),
   async (c) => {
-    const { db } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const input = await parseBody(c, uploadPrecheckSchema);
     if (input.folderId) await assertFolderAccess(c, input.folderId, 'edit');
     const hidden = (await getFolderAccess(c)).hiddenIds;
-    const duplicate = await findDuplicate(db, workspaceId, input.sha256, hidden);
-    const sameName = (
-      await db
-        .select({ documentId: documents.id, name: documents.name })
-        .from(documents)
-        .where(
-          and(
-            eq(documents.workspaceId, workspaceId),
-            eq(documents.name, input.fileName),
-            input.folderId ? eq(documents.folderId, input.folderId) : isNull(documents.folderId),
-          ),
-        )
-        .limit(1)
+    const duplicate = await findDuplicate(fs, workspaceId, input.sha256, hidden);
+    const same = (
+      await fs.query(docsPath(workspaceId), {
+        where: [
+          { field: 'name', op: '==', value: input.fileName },
+          { field: 'folderId', op: '==', value: input.folderId ?? null },
+        ],
+        limit: 1,
+      })
     )[0];
+    const sameName = same ? { documentId: same.id, name: same.data.name as string } : null;
     return c.json({
       duplicate: duplicate ?? null,
       // Mesmo nome com conteúdo diferente: o cliente pode oferecer "enviar como nova versão".
@@ -195,7 +145,8 @@ uploadRoutes.post(
 );
 
 uploadRoutes.post('/:workspaceId/uploads', requireWorkspacePermission('edit'), async (c) => {
-  const { db, storage, config } = c.get('deps');
+  const fs = requireFirestore(c.get('deps'));
+  const { storage, config } = c.get('deps');
   const { workspaceId } = c.get('member');
   const user = c.get('user');
   const input = await parseBody(c, createSchema);
@@ -204,29 +155,23 @@ uploadRoutes.post('/:workspaceId/uploads', requireWorkspacePermission('edit'), a
     throw new AppError('STORAGE_NOT_CONFIGURED', 503, 'Armazenamento de arquivos não configurado.');
   }
 
-  const quotas = await loadQuotas(c.get('deps').fs);
+  const quotas = await loadQuotas(fs);
   let folderId = input.folderId ?? null;
   if (input.documentId) {
-    const doc = (
-      await db
-        .select({ id: documents.id, folderId: documents.folderId })
-        .from(documents)
-        .where(and(eq(documents.id, input.documentId), eq(documents.workspaceId, workspaceId)))
-        .limit(1)
-    )[0];
+    const doc = await getDocument(fs, workspaceId, input.documentId);
     if (!doc) throw notFound();
     await assertFolderAccess(c, doc.folderId, 'edit');
-    if ((await versionStats(db, doc.id)).count >= MAX_VERSIONS_PER_DOCUMENT) {
+    if (doc.versionCount >= MAX_VERSIONS_PER_DOCUMENT) {
       throw new AppError('QUOTA_EXCEEDED', 429, 'Limite de versões do documento atingido.');
     }
     folderId = doc.folderId;
   }
   if (!input.documentId && folderId) await assertFolderAccess(c, folderId, 'edit');
-  await assertQuota(db, quotas, workspaceId, user.id, input.size, !input.documentId);
+  await assertQuota(fs, quotas, workspaceId, user.id, input.size, !input.documentId);
 
   if (!input.allowDuplicate) {
     const dup = await findDuplicate(
-      db,
+      fs,
       workspaceId,
       input.sha256,
       (await getFolderAccess(c)).hiddenIds,
@@ -240,14 +185,13 @@ uploadRoutes.post('/:workspaceId/uploads', requireWorkspacePermission('edit'), a
   }
 
   if (!input.documentId && folderId) {
-    if (!(await getFolder(requireFirestore(c.get('deps')), workspaceId, folderId))) {
-      throw notFound();
-    }
+    if (!(await getFolder(fs, workspaceId, folderId))) throw notFound();
   }
 
   const uploadId = crypto.randomUUID();
   const storageKey = `ws/${workspaceId}/${uploadId}`;
-  const expiresAt = Date.now() + UPLOAD_URL_TTL_SECONDS * 1000;
+  const now = Date.now();
+  const expiresAt = now + UPLOAD_URL_TTL_SECONDS * 1000;
   const signed = await storage.createUploadUrl({
     key: storageKey,
     contentType: input.mime,
@@ -255,29 +199,37 @@ uploadRoutes.post('/:workspaceId/uploads', requireWorkspacePermission('edit'), a
     expiresInSeconds: UPLOAD_URL_TTL_SECONDS,
   });
 
-  await runBatch(db, [
-    db.insert(uploads).values({
-      id: uploadId,
-      workspaceId,
-      folderId,
-      documentId: input.documentId ?? null,
-      userId: user.id,
-      fileName: input.fileName,
-      declaredMime: input.mime,
-      declaredSize: input.size,
-      sha256: input.sha256,
-      storageKey,
-      expiresAt,
-    }),
+  await fs.commit([
+    {
+      op: 'create',
+      path: uploadPath(workspaceId, uploadId),
+      data: {
+        folderId,
+        documentId: input.documentId ?? null,
+        userId: user.id,
+        fileName: input.fileName,
+        declaredMime: input.mime,
+        declaredSize: input.size,
+        sha256: input.sha256,
+        storageKey,
+        status: 'pending',
+        rejectReason: null,
+        expiresAt,
+        createdAt: now,
+      },
+    },
     // A URL assinada nunca é registrada; só metadados.
-    auditEntry(db, {
-      userId: user.id,
-      workspaceId,
-      action: 'upload.requested',
-      targetType: 'upload',
-      targetId: uploadId,
-      meta: { size: input.size, mime: input.mime },
-    }),
+    auditWrite(
+      {
+        userId: user.id,
+        workspaceId,
+        action: 'upload.requested',
+        targetType: 'upload',
+        targetId: uploadId,
+        meta: { size: input.size, mime: input.mime },
+      },
+      now,
+    ),
   ]);
 
   return c.json(
@@ -290,7 +242,8 @@ uploadRoutes.post(
   '/:workspaceId/uploads/:uploadId/complete',
   requireWorkspacePermission('edit'),
   async (c) => {
-    const { db, storage } = c.get('deps');
+    const fs = requireFirestore(c.get('deps'));
+    const { storage } = c.get('deps');
     const { workspaceId } = c.get('member');
     const user = c.get('user');
     if (!storage) {
@@ -301,30 +254,32 @@ uploadRoutes.post(
       );
     }
 
-    const upload = (
-      await db
-        .select()
-        .from(uploads)
-        .where(
-          and(
-            eq(uploads.id, c.req.param('uploadId')),
-            eq(uploads.workspaceId, workspaceId),
-            eq(uploads.userId, user.id),
-          ),
-        )
-        .limit(1)
-    )[0];
-    if (!upload) throw notFound();
+    const uploadId = c.req.param('uploadId');
+    const raw = await fs.get(uploadPath(workspaceId, uploadId));
+    if (!raw || raw.userId !== user.id) throw notFound();
+    const upload = {
+      id: uploadId,
+      folderId: (raw.folderId as string | null) ?? null,
+      documentId: (raw.documentId as string | null) ?? null,
+      fileName: raw.fileName as string,
+      declaredMime: raw.declaredMime as string,
+      declaredSize: raw.declaredSize as number,
+      sha256: raw.sha256 as string,
+      storageKey: raw.storageKey as string,
+      status: raw.status as string,
+      expiresAt: raw.expiresAt as number,
+    };
     if (upload.status !== 'pending') throw new AppError('CONFLICT', 409, 'Upload já finalizado.');
 
     const reject = async (code: ErrorCode, reason: string, status: number): Promise<never> => {
       await storage.delete(upload.storageKey);
-      await runBatch(db, [
-        db
-          .update(uploads)
-          .set({ status: 'rejected', rejectReason: reason })
-          .where(eq(uploads.id, upload.id)),
-        auditEntry(db, {
+      await fs.commit([
+        {
+          op: 'update',
+          path: uploadPath(workspaceId, upload.id),
+          data: { status: 'rejected', rejectReason: reason },
+        },
+        auditWrite({
           userId: user.id,
           workspaceId,
           action: 'upload.rejected',
@@ -346,7 +301,7 @@ uploadRoutes.post(
       return reject('FILE_CONTENT_MISMATCH', 'size_mismatch', 422);
     }
 
-    const quotas = await loadQuotas(c.get('deps').fs);
+    const quotas = await loadQuotas(fs);
     const headBytes = await storage.readRange(
       upload.storageKey,
       0,
@@ -364,83 +319,97 @@ uploadRoutes.post(
     if (!check.ok)
       return reject(check.code, check.code.toLowerCase(), FILE_ERROR_STATUS[check.code] ?? 422);
 
-    await assertQuota(db, quotas, workspaceId, user.id, head.size, !upload.documentId);
+    await assertQuota(fs, quotas, workspaceId, user.id, head.size, !upload.documentId);
+
+    const now = Date.now();
+    const hashDoc = (versionId: string, documentId: string) => ({
+      op: 'create' as const,
+      path: `${hashesPath(workspaceId)}/${versionId}`,
+      data: {
+        sha256: upload.sha256,
+        simhash: null,
+        documentId,
+        versionId,
+        verifiedByStorage: storage.verifiesChecksumOnUpload,
+        createdAt: now,
+      },
+    });
+    const versionData = {
+      sizeBytes: head.size,
+      mime: check.mime,
+      sha256: upload.sha256,
+      storageKey: upload.storageKey,
+      createdBy: user.id,
+      createdAt: now,
+      pagesStored: 0,
+      charsStored: 0,
+    };
 
     if (upload.documentId) {
-      const doc = (
-        await db
-          .select({ id: documents.id, name: documents.name })
-          .from(documents)
-          .where(and(eq(documents.id, upload.documentId), eq(documents.workspaceId, workspaceId)))
-          .limit(1)
-      )[0];
-      if (!doc) return reject('NOT_FOUND', 'document_missing', 404);
-      const stats = await versionStats(db, doc.id);
-      if (stats.count >= MAX_VERSIONS_PER_DOCUMENT) {
-        return reject('QUOTA_EXCEEDED', 'version_limit', 429);
-      }
+      const documentId = upload.documentId;
       const newVersionId = crypto.randomUUID();
-      const versionNumber = stats.max + 1;
-      try {
-        await runBatch(db, [
-          db.insert(documentVersions).values({
-            id: newVersionId,
-            documentId: doc.id,
-            workspaceId,
-            versionNumber,
-            storageKey: upload.storageKey,
-            sizeBytes: head.size,
-            mime: check.mime,
-            sha256: upload.sha256,
-            createdBy: user.id,
-          }),
-          db.insert(documentHashes).values({
-            workspaceId,
-            documentVersionId: newVersionId,
-            sha256: upload.sha256,
-            verifiedByStorage: storage.verifiesChecksumOnUpload,
-          }),
-          db
-            .update(documents)
-            .set({
+      // Número da versão, limite e "upload ainda pendente" conferidos na mesma transação:
+      // duas conclusões simultâneas nunca repetem o número nem aplicam o mesmo upload duas vezes.
+      const out = await fs.transaction(async (tx) => {
+        const doc = await tx.get(docPath(workspaceId, documentId));
+        const up = await tx.get(uploadPath(workspaceId, upload.id));
+        if (!doc) return { missing: true as const };
+        if (!up || up.status !== 'pending') {
+          throw new AppError('CONFLICT', 409, 'Upload já finalizado.');
+        }
+        if (((doc.versionCount as number) ?? 0) >= MAX_VERSIONS_PER_DOCUMENT) {
+          return { limit: true as const };
+        }
+        const versionNumber = ((doc.lastVersionNumber as number) ?? 0) + 1;
+        const writes: Write[] = [
+          {
+            op: 'create',
+            path: versionPath(workspaceId, documentId, newVersionId),
+            data: { ...versionData, versionNumber },
+          },
+          hashDoc(newVersionId, documentId),
+          {
+            op: 'update',
+            path: docPath(workspaceId, documentId),
+            data: {
               currentVersionId: newVersionId,
               mime: check.mime,
               status: 'needs_text',
-              updatedAt: Date.now(),
-            })
-            .where(eq(documents.id, doc.id)),
-          // Metadados da versão anterior ficam obsoletos até a nova extração.
-          db.delete(documentMetadata).where(eq(documentMetadata.documentId, doc.id)),
-          db
-            .update(workspaces)
-            .set({ storageBytesUsed: sql`${workspaces.storageBytesUsed} + ${head.size}` })
-            .where(eq(workspaces.id, workspaceId)),
-          db.update(uploads).set({ status: 'completed' }).where(eq(uploads.id, upload.id)),
-          auditEntry(db, {
-            userId: user.id,
-            workspaceId,
-            action: 'document.version_added',
-            targetType: 'document',
-            targetId: doc.id,
-            meta: { versionNumber, size: head.size },
-          }),
-        ]);
-      } catch (err) {
-        // Duas conclusões simultâneas disputando o mesmo número de versão.
-        if (err instanceof Error && /UNIQUE/i.test(`${err.message} ${String(err.cause ?? '')}`)) {
-          throw new AppError(
-            'CONFLICT',
-            409,
-            'Outra versão foi criada ao mesmo tempo. Tente de novo.',
-          );
-        }
-        throw err;
-      }
+              sizeBytes: head.size,
+              sha256: upload.sha256,
+              simhash: null,
+              versionCount: ((doc.versionCount as number) ?? 0) + 1,
+              lastVersionNumber: versionNumber,
+              // Metadados da versão anterior ficam obsoletos até a nova extração.
+              metadata: null,
+              updatedAt: now,
+            },
+          },
+          ...wsCounters(workspaceId, { storageBytesUsed: head.size }),
+          ...memberBytes(workspaceId, user.id, head.size),
+          { op: 'update', path: uploadPath(workspaceId, upload.id), data: { status: 'completed' } },
+          auditWrite(
+            {
+              userId: user.id,
+              workspaceId,
+              action: 'document.version_added',
+              targetType: 'document',
+              targetId: documentId,
+              meta: { versionNumber, size: head.size },
+            },
+            now,
+          ),
+        ];
+        for (const w of writes) tx.write(w);
+        return { versionNumber, name: doc.name as string };
+      });
+      if ('missing' in out) return reject('NOT_FOUND', 'document_missing', 404);
+      if ('limit' in out) return reject('QUOTA_EXCEEDED', 'version_limit', 429);
       return c.json(
         {
-          document: { id: doc.id, name: doc.name, mime: check.mime, status: 'needs_text' },
+          document: { id: documentId, name: out.name, mime: check.mime, status: 'needs_text' },
           versionId: newVersionId,
-          versionNumber,
+          versionNumber: out.versionNumber,
         },
         201,
       );
@@ -448,51 +417,56 @@ uploadRoutes.post(
 
     const documentId = crypto.randomUUID();
     const versionId = crypto.randomUUID();
-    await runBatch(db, [
-      db.insert(documents).values({
-        id: documentId,
-        workspaceId,
-        folderId: upload.folderId,
-        name: upload.fileName,
-        mime: check.mime,
-        status: 'needs_text',
-        currentVersionId: versionId,
-        createdBy: user.id,
-      }),
-      db.insert(documentVersions).values({
-        id: versionId,
-        documentId,
-        workspaceId,
-        versionNumber: 1,
-        storageKey: upload.storageKey,
-        sizeBytes: head.size,
-        mime: check.mime,
-        sha256: upload.sha256,
-        createdBy: user.id,
-      }),
-      db.insert(documentHashes).values({
-        workspaceId,
-        documentVersionId: versionId,
-        sha256: upload.sha256,
-        verifiedByStorage: storage.verifiesChecksumOnUpload,
-      }),
-      db
-        .update(workspaces)
-        .set({
-          storageBytesUsed: sql`${workspaces.storageBytesUsed} + ${head.size}`,
-          documentCount: sql`${workspaces.documentCount} + 1`,
-        })
-        .where(eq(workspaces.id, workspaceId)),
-      db.update(uploads).set({ status: 'completed' }).where(eq(uploads.id, upload.id)),
-      auditEntry(db, {
-        userId: user.id,
-        workspaceId,
-        action: 'upload.completed',
-        targetType: 'document',
-        targetId: documentId,
-        meta: { size: head.size, mime: check.mime },
-      }),
-    ]);
+    await fs.transaction(async (tx) => {
+      const up = await tx.get(uploadPath(workspaceId, upload.id));
+      if (!up || up.status !== 'pending')
+        throw new AppError('CONFLICT', 409, 'Upload já finalizado.');
+      const writes: Write[] = [
+        {
+          op: 'create',
+          path: docPath(workspaceId, documentId),
+          data: {
+            docId: documentId,
+            folderId: upload.folderId,
+            name: upload.fileName,
+            mime: check.mime,
+            status: 'needs_text',
+            currentVersionId: versionId,
+            createdBy: user.id,
+            createdAt: now,
+            updatedAt: now,
+            sizeBytes: head.size,
+            sha256: upload.sha256,
+            simhash: null,
+            versionCount: 1,
+            lastVersionNumber: 1,
+            metadata: null,
+            analysis: null,
+          },
+        },
+        {
+          op: 'create',
+          path: versionPath(workspaceId, documentId, versionId),
+          data: { ...versionData, versionNumber: 1 },
+        },
+        hashDoc(versionId, documentId),
+        ...wsCounters(workspaceId, { storageBytesUsed: head.size, documentCount: 1 }),
+        ...memberBytes(workspaceId, user.id, head.size),
+        { op: 'update', path: uploadPath(workspaceId, upload.id), data: { status: 'completed' } },
+        auditWrite(
+          {
+            userId: user.id,
+            workspaceId,
+            action: 'upload.completed',
+            targetType: 'document',
+            targetId: documentId,
+            meta: { size: head.size, mime: check.mime },
+          },
+          now,
+        ),
+      ];
+      for (const w of writes) tx.write(w);
+    });
 
     return c.json(
       {

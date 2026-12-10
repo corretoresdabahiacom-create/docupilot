@@ -5,7 +5,6 @@ import {
   pdfBytes,
   registerUser,
   setSetting,
-  syncWorkspaceToLegacy,
   type TestEnv,
 } from '../test/helpers';
 
@@ -21,7 +20,6 @@ beforeEach(async () => {
   const org = await owner.client.post('/api/organizations', { name: 'Acme Ltda' });
   expect(org.status).toBe(201);
   wsId = org.json.workspace.id;
-  await syncWorkspaceToLegacy(env, wsId);
   counter = 0;
 });
 
@@ -34,7 +32,6 @@ async function join(role: string, email: string, by: Client = owner.client): Pro
   const user = await registerUser(env, email, email.split('@')[0]);
   const acc = await user.client.post('/api/invites/accept', { token: inv.json.invite.token });
   expect(acc.status).toBe(200);
-  await syncWorkspaceToLegacy(env, wsId);
   return user;
 }
 
@@ -520,7 +517,6 @@ describe('cota por membro', () => {
       quotaBytes: 500,
     });
     expect(set.status).toBe(200);
-    await syncWorkspaceToLegacy(env, wsId); // uploads ainda leem a cota do Postgres
 
     expect((await upload(editor.client, null, 300)).done?.status).toBe(201);
     const over = await upload(editor.client, null, 300);
@@ -539,7 +535,6 @@ describe('cota por membro', () => {
 
     // voltar ao padrão
     await owner.client.request('PATCH', `${W()}/members/${editor.userId}`, { quotaBytes: null });
-    await syncWorkspaceToLegacy(env, wsId);
     expect((await upload(editor.client, null, 300)).done?.status).toBe(201);
   });
 

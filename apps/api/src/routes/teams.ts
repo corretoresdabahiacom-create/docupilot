@@ -1,4 +1,3 @@
-import { eq, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   canAssignRole,
@@ -13,7 +12,6 @@ import {
   workspaceCreateSchema,
 } from '@docupilot/shared';
 import { randomToken, sha256Hex } from '../auth/crypto';
-import { documentVersions } from '../db/schema';
 import { folderPath, getFolder, grantPath, grantsOfFolder, grantsPath } from '../store/folders';
 import { AppError, forbidden, notFound } from '../errors';
 import type { Write } from '../firestore/client';
@@ -135,25 +133,11 @@ teamRoutes.post('/organizations/:orgId/workspaces', requireAuth, async (c) => {
 
 // ---------- membros ----------
 
-/** TRANSITÓRIO: o uso por membro ainda vem dos documentos, que seguem no Postgres. */
-async function memberUsage(db: AppVariables['deps']['db'], workspaceId: string) {
-  const rows = await db
-    .select({
-      userId: documentVersions.createdBy,
-      total: sql<number>`coalesce(sum(${documentVersions.sizeBytes}), 0)`,
-    })
-    .from(documentVersions)
-    .where(eq(documentVersions.workspaceId, workspaceId))
-    .groupBy(documentVersions.createdBy);
-  return new Map(rows.map((r) => [r.userId, Number(r.total)]));
-}
-
 teamRoutes.get(
   '/workspaces/:workspaceId/members',
   requireAuth,
   requireWorkspacePermission('read'),
   async (c) => {
-    const { db } = c.get('deps');
     const fs = requireFirestore(c.get('deps'));
     const { workspaceId, role } = c.get('member');
     const me = c.get('user');
@@ -166,7 +150,6 @@ teamRoutes.get(
       fs,
       rows.map((r) => r.id),
     );
-    const usage = await memberUsage(db, workspaceId);
     return c.json({
       members: rows.map((m) => {
         const u = users.get(m.id);
@@ -181,7 +164,7 @@ teamRoutes.get(
           ...(manager ? { email: u?.email } : {}),
           ...(manager || m.id === me.id
             ? {
-                usedBytes: usage.get(m.id) ?? 0,
+                usedBytes: (m.data.bytesUploaded as number | undefined) ?? 0,
                 quotaBytes: quotaBytes ?? quotas.storageBytesPerMember,
                 quotaIsDefault: quotaBytes === null,
               }
@@ -587,8 +570,6 @@ function safeJson(s: string): unknown {
 }
 
 // ---------- pastas compartilhadas (restritas + concessões por membro) ----------
-// TRANSITÓRIO: pastas e concessões seguem no Postgres até a fatia de pastas; membros e auditoria já
-// vêm do Firestore.
 
 async function loadFolder(c: Parameters<typeof requireAuth>[0], folderId: string) {
   const { workspaceId } = c.get('member');

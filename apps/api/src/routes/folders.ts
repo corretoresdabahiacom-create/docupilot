@@ -1,4 +1,3 @@
-import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   folderCreateSchema,
@@ -7,7 +6,7 @@ import {
   MAX_FOLDERS_PER_WORKSPACE,
 } from '@docupilot/shared';
 import { assertFolderAccess, getFolderAccess } from '../access';
-import { documents } from '../db/schema';
+import { docsPath } from '../store/documents';
 import { AppError, notFound } from '../errors';
 import { requireFirestore } from '../firestoreDeps';
 import { parseBody } from '../http';
@@ -194,7 +193,6 @@ folderRoutes.delete(
   '/:workspaceId/folders/:folderId',
   requireWorkspacePermission('delete'),
   async (c) => {
-    const { db } = c.get('deps');
     const fs = requireFirestore(c.get('deps'));
     const { workspaceId } = c.get('member');
     const user = c.get('user');
@@ -205,12 +203,10 @@ folderRoutes.delete(
       where: [{ field: 'parentId', op: '==', value: folderId }],
       limit: 1,
     });
-    // TRANSITÓRIO: documentos ainda no Postgres até a fatia de documentos migrar.
-    const doc = await db
-      .select({ id: documents.id })
-      .from(documents)
-      .where(and(eq(documents.workspaceId, workspaceId), eq(documents.folderId, folderId)))
-      .limit(1);
+    const doc = await fs.query(docsPath(workspaceId), {
+      where: [{ field: 'folderId', op: '==', value: folderId }],
+      limit: 1,
+    });
     if (child.length > 0 || doc.length > 0) {
       throw new AppError('CONFLICT', 409, 'A pasta não está vazia.');
     }

@@ -1,12 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import {
-  Client,
-  PASSWORD,
-  createTestEnv,
-  registerUser,
-  schema,
-  type TestEnv,
-} from '../test/helpers';
+import { Client, PASSWORD, createTestEnv, registerUser, type TestEnv } from '../test/helpers';
 
 let env: TestEnv;
 beforeEach(async () => {
@@ -23,9 +16,9 @@ describe('cadastro', () => {
     expect(me.json.workspaces).toEqual([
       { id: workspaceId, name: 'Pessoal', isPersonal: true, role: 'owner' },
     ]);
-    const orgs = await env.db.select().from(schema.organizations);
+    const orgs = await env.fs.query('organizations');
     expect(orgs).toHaveLength(1);
-    expect(orgs[0]?.kind).toBe('personal');
+    expect(orgs[0]?.data.kind).toBe('personal');
   });
 
   it('cookie é HttpOnly e SameSite=Lax', async () => {

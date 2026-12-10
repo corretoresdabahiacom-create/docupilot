@@ -3,10 +3,8 @@ import {
   addMember,
   Client,
   createTestEnv,
-  eq,
   pdfBytes,
   registerUser,
-  schema,
   setSetting,
   sha,
   type TestEnv,
@@ -42,7 +40,9 @@ describe('emissão da URL assinada', () => {
     expect(res.status).toBe(201);
     expect(res.json.url).toContain('storage.test');
     expect(res.json.method).toBe('PUT');
-    const logs = JSON.stringify(await env.db.select().from(schema.auditLogs));
+    const logs = JSON.stringify(
+      (await env.fs.query('auditLogs', { limit: 1000 })).map((r) => r.data),
+    );
     expect(logs).not.toContain('storage.test');
     expect(logs).toContain('upload.requested');
   });
@@ -111,16 +111,11 @@ describe('conclusão e validação do conteúdo', () => {
     expect(done.json.document.status).toBe('needs_text');
     const list = await owner.client.get(`${base()}/documents`);
     expect(list.json.documents).toHaveLength(1);
-    const ws = (
-      await env.db
-        .select()
-        .from(schema.workspaces)
-        .where(eq(schema.workspaces.id, owner.workspaceId))
-    )[0]!;
+    const ws = (await env.fs.get(`workspaces/${owner.workspaceId}`))!;
     expect(ws.storageBytesUsed).toBe(200);
     expect(ws.documentCount).toBe(1);
-    const hashes = await env.db.select().from(schema.documentHashes);
-    expect(hashes[0]?.verifiedByStorage).toBe(true);
+    const hashes = await env.fs.query(`workspaces/${owner.workspaceId}/hashes`);
+    expect(hashes[0]?.data.verifiedByStorage).toBe(true);
   });
 
   it('responde 409 se o arquivo ainda não foi enviado (sem rejeitar o upload)', async () => {
@@ -139,8 +134,10 @@ describe('conclusão e validação do conteúdo', () => {
     expect(res.status).toBe(422);
     expect(res.json.error.code).toBe('FILE_CONTENT_MISMATCH');
     expect(env.storage!.objects.has(key(id))).toBe(false);
-    expect((await env.db.select().from(schema.uploads))[0]?.status).toBe('rejected');
-    expect(await env.db.select().from(schema.documents)).toHaveLength(0);
+    expect((await env.fs.query(`workspaces/${owner.workspaceId}/uploads`))[0]?.data.status).toBe(
+      'rejected',
+    );
+    expect(await env.fs.query(`workspaces/${owner.workspaceId}/documents`)).toHaveLength(0);
   });
 
   it('recusa quando o tamanho real difere do declarado', async () => {
@@ -153,7 +150,9 @@ describe('conclusão e validação do conteúdo', () => {
   it('recusa upload expirado e remove o objeto', async () => {
     const id = await start();
     env.storage!.put(key(id), pdfBytes(200));
-    await env.db.update(schema.uploads).set({ expiresAt: Date.now() - 1 });
+    await env.fs.update(`workspaces/${owner.workspaceId}/uploads/${id}`, {
+      expiresAt: Date.now() - 1,
+    });
     expect((await owner.client.post(`${base()}/uploads/${id}/complete`)).status).toBe(409);
     expect(env.storage!.objects.has(key(id))).toBe(false);
   });

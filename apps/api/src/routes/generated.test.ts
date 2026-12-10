@@ -4,7 +4,7 @@ import {
   addMember,
   createTestEnv,
   registerUser,
-  schema,
+  auditActions,
   setSetting,
   type TestEnv,
 } from '../test/helpers';
@@ -190,10 +190,9 @@ describe('exportação', () => {
     ).toBe(400);
     const r = await owner.client.post(`${ws()}/generated/${id}/exports`, { format: 'pdf' });
     expect(r.status).toBe(200);
-    const audit = (await env.db.select().from(schema.auditLogs)).map((a) => a.action);
-    expect(audit).toContain('generated.exported');
-    const usage = await env.db.select().from(schema.usageRecords);
-    expect(usage.some((u) => u.metric === 'exports')).toBe(true);
+    expect(await auditActions(env)).toContain('generated.exported');
+    const usage = await env.fs.query(`workspaces/${owner.workspaceId}/usage`);
+    expect(usage.some((u) => u.id.startsWith('exports__'))).toBe(true);
   });
 
   it('acima da cota mensal é 429', async () => {

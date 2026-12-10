@@ -4,10 +4,8 @@ import {
   addMember,
   Client,
   createTestEnv,
-  eq,
   pdfBytes,
   registerUser,
-  schema,
   setSetting,
   type TestEnv,
 } from '../test/helpers';
@@ -15,6 +13,19 @@ import {
 let env: TestEnv;
 let owner: Awaited<ReturnType<typeof registerUser>>;
 let counter = 0;
+type RawField = {
+  fieldType: string;
+  normalizedValue: string;
+  confidence: number;
+  sourceKind: string;
+  sources: unknown[];
+};
+/** Todos os campos gravados do documento (de qualquer execução da análise). */
+const rawFields = async (documentId: string) =>
+  (await env.fs.query(`workspaces/${owner.workspaceId}/documents/${documentId}/fields`)).map(
+    (r) => r.data as unknown as RawField,
+  );
+
 beforeEach(async () => {
   env = await createTestEnv();
   owner = await registerUser(env, 'owner@example.com');
@@ -146,8 +157,9 @@ describe('POST/GET analysis', () => {
     await owner.client.post(analysisUrl(d), bodyFor(CONTRACT, d.documentId));
     const second = await owner.client.get(analysisUrl(d));
     expect(second.json.fields).toHaveLength(first);
-    const rows = await env.db.select().from(schema.extractionSources);
-    expect(rows.filter((r) => r.documentId === d.documentId)).toHaveLength(
+    const rows = await rawFields(d.documentId);
+    expect(rows).toHaveLength(first);
+    expect(rows.reduce((n, f) => n + f.sources.length, 0)).toBe(
       (second.json.fields as any[]).reduce((n, f) => n + f.sources.length, 0),
     );
   });
@@ -176,7 +188,7 @@ describe('POST/GET analysis', () => {
       const res = await owner.client.post(analysisUrl(d), body);
       expect(res.status).toBe(200);
       expect(res.json.rejected).toBe(3);
-      const rows = await env.db.select().from(schema.extractedFields);
+      const rows = await rawFields(d.documentId);
       expect(rows.some((r) => r.normalizedValue === '99999999999')).toBe(false);
     });
 
@@ -196,7 +208,7 @@ describe('POST/GET analysis', () => {
         candidates: [],
       });
       expect(res.status).toBe(400);
-      expect(await env.db.select().from(schema.extractedFields)).toHaveLength(0);
+      expect(await rawFields(d.documentId)).toHaveLength(0);
     });
 
     it('ignora confiança/valor normalizado enviados pelo cliente', async () => {
@@ -212,7 +224,8 @@ describe('POST/GET analysis', () => {
         })),
       });
       expect(res.status).toBe(200);
-      const rows = await env.db.select().from(schema.extractedFields);
+      const rows = await rawFields(d.documentId);
+      expect(rows.length).toBeGreaterThan(0);
       expect(rows.every((r) => r.confidence >= 0.5)).toBe(true);
       expect(rows.every((r) => r.normalizedValue !== 'x' && r.sourceKind !== 'ocr')).toBe(true);
     });
@@ -495,24 +508,10 @@ describe('permissões e quota', () => {
     await owner.client.post(analysisUrl(d), bodyFor(CONTRACT, d.documentId));
     const del = await owner.client.request('DELETE', `${ws()}/documents/${d.documentId}`);
     expect(del.status).toBe(200);
-    expect(
-      await env.db
-        .select()
-        .from(schema.extractedFields)
-        .where(eq(schema.extractedFields.documentId, d.documentId)),
-    ).toHaveLength(0);
-    expect(
-      await env.db
-        .select()
-        .from(schema.extractionSources)
-        .where(eq(schema.extractionSources.documentId, d.documentId)),
-    ).toHaveLength(0);
-    expect(
-      await env.db
-        .select()
-        .from(schema.documentTasks)
-        .where(eq(schema.documentTasks.documentId, d.documentId)),
-    ).toHaveLength(0);
+    const base = `workspaces/${owner.workspaceId}/documents/${d.documentId}`;
+    expect(await rawFields(d.documentId)).toHaveLength(0);
+    expect(await env.fs.query(`${base}/findings`)).toHaveLength(0);
+    expect(await env.fs.get(base)).toBeNull();
   });
 });
 

@@ -7,7 +7,7 @@ Plataforma multi-tenant para organizar, extrair, comparar, preencher e gerar doc
 ## Estrutura
 
 ```
-apps/api         Cloudflare Worker (Hono + Drizzle + Postgres/Supabase)
+apps/api         Cloudflare Worker (Hono + Firestore via REST)
 apps/web         React + Vite + Tailwind (PWA)
 packages/shared  Papéis, quotas, validação de arquivos, esquemas zod
 docs/            Decisões, limites do free tier, arquitetura, segurança
@@ -21,9 +21,9 @@ pnpm lint && pnpm typecheck && pnpm test
 pnpm --filter @docupilot/web build
 ```
 
-A API roda em Workers com **Postgres no Supabase** (driver `postgres.js` pelo pooler, porta 6543). Para usar: crie um projeto Supabase (plano Free), copie a connection string do **Transaction pooler**, aplique `apps/api/migrations/0000_*.sql` e `0001_*.sql` (SQL Editor do Supabase ou `psql`) e grave o segredo com `wrangler secret put DATABASE_URL`. Sem `DATABASE_URL` a API responde 503 `SERVICE_NOT_CONFIGURED` (só `/health` funciona). Em desenvolvimento use `DATABASE_URL` em `apps/api/.dev.vars` e `pnpm --filter @docupilot/api dev`; o front usa proxy para `localhost:8787` (`pnpm --filter @docupilot/web dev`). Os testes não precisam de Supabase: rodam em Postgres embutido (PGlite) com as mesmas migrações.
+A API roda em Workers com **Firestore** (REST + service account, plano Spark). Para usar: ative o Firestore (modo Native, ex.: `southamerica-east1`) no projeto Firebase, gere uma chave de service account, grave `wrangler secret put FIREBASE_SERVICE_ACCOUNT` (o JSON inteiro; nunca no repositório) e defina `FIREBASE_PROJECT_ID`; implante os índices com `firebase deploy --only firestore:indexes` (`apps/api/firestore.indexes.json`). Sem essas variáveis a API responde 503 `SERVICE_NOT_CONFIGURED` (só `/health` funciona). Testes: `pnpm --filter @docupilot/api test` sobe o emulador do Firestore sozinho (requer Java). Primeiro admin: em `users/{id}` marque `isPlatformAdmin: true` no console do Firebase.
 
-Teste de fumaça no navegador (Chromium): compile o front, suba `apps/api/e2e/server.ts` com `tsx` e rode `node apps/web/e2e/smoke.mjs` (Playwright não é dependência do repositório).
+Teste de fumaça no navegador (Chromium): compile o front, suba `apps/api/e2e/server.ts` com `tsx` dentro de `npx firebase-tools emulators:exec --only firestore --project demo-docupilot` e rode `node apps/web/e2e/smoke.mjs` (Playwright não é dependência do repositório).
 
 ## Documentação
 

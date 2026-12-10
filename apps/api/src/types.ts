@@ -1,16 +1,10 @@
-import type { PgDatabase } from 'drizzle-orm/pg-core';
 import type { Permission, Role } from '@docupilot/shared';
 import type { FolderAccess } from './access';
-import type * as schema from './db/schema';
 import type { Firestore } from './firestore/client';
 import type { StorageProvider } from './storage/types';
 
-export type Db = PgDatabase<any, typeof schema>;
-
 /** Bindings e segredos do Worker. Tudo opcional é "não configurado" (R4). */
 export interface Env {
-  /** Connection string do Postgres (Supabase, pooler porta 6543). Segredo: `wrangler secret put DATABASE_URL`. */
-  DATABASE_URL?: string;
   STORAGE_BUCKET?: R2Bucket;
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;
@@ -43,15 +37,14 @@ export interface AppConfig {
   piiKey?: string;
   /** Só testes: reduz os limites do motor de workflow (timeout/retry). */
   workflowLimits?: { stepTimeoutMs?: number; totalTimeoutMs?: number; maxRetries?: number };
-  /** `false` quando o Worker está sem `DATABASE_URL` (R4). Ausente nos testes = configurado. */
+  /** `false` quando o Worker está sem Firestore configurado (R4). Ausente nos testes = configurado. */
   databaseConfigured?: boolean;
   pbkdf2Iterations: number;
   fetchImpl?: typeof fetch;
 }
 
 export interface AppDeps {
-  db: Db;
-  /** Firestore (fatias já migradas na Fase 9). `null` = não configurado (R4). */
+  /** Firestore (banco único desde a Fase 9). `null` = não configurado (R4). */
   fs: Firestore | null;
   storage: StorageProvider | null;
   config: AppConfig;
