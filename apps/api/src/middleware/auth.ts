@@ -2,6 +2,7 @@ import type { MiddlewareHandler } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { cookieName, resolveSession } from '../auth/session';
 import { unauthenticated } from '../errors';
+import { requireFirestore } from '../firestoreDeps';
 import type { AppVariables } from '../types';
 
 export function setSessionCookie(
@@ -26,10 +27,11 @@ export function clearSessionCookie(
 }
 
 export const requireAuth: MiddlewareHandler<{ Variables: AppVariables }> = async (c, next) => {
-  const { db, config } = c.get('deps');
+  const deps = c.get('deps');
+  const { config } = deps;
   const token = getCookie(c, cookieName(config.environment));
   if (!token) throw unauthenticated();
-  const session = await resolveSession(db, token, Date.now());
+  const session = await resolveSession(requireFirestore(deps), token, Date.now());
   if (!session) {
     clearSessionCookie(c, config.environment);
     throw unauthenticated();

@@ -1,13 +1,13 @@
-import { and, eq } from 'drizzle-orm';
 import type { MiddlewareHandler } from 'hono';
 import { can, isRole, type Permission } from '@docupilot/shared';
-import { workspaceMembers } from '../db/schema';
 import { forbidden, notFound } from '../errors';
+import { requireFirestore } from '../firestoreDeps';
+import { getMemberRole } from '../store/identity';
 import type { AppVariables } from '../types';
 
 /**
  * user → workspace → permissão. Quem não é membro recebe 404 (não revela a existência do
- * workspace); quem é membro sem a permissão recebe 403.
+ * workspace); quem é membro sem a permissão recebe 403. Custo: 1 leitura no Firestore.
  */
 export function requireWorkspacePermission(
   permission: Permission,
@@ -16,15 +16,7 @@ export function requireWorkspacePermission(
     const workspaceId = c.req.param('workspaceId');
     if (!workspaceId) throw notFound();
     const user = c.get('user');
-    const rows = await c
-      .get('deps')
-      .db.select({ role: workspaceMembers.role })
-      .from(workspaceMembers)
-      .where(
-        and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.userId, user.id)),
-      )
-      .limit(1);
-    const role = rows[0]?.role;
+    const role = await getMemberRole(requireFirestore(c.get('deps')), workspaceId, user.id);
     if (!role || !isRole(role)) throw notFound();
     if (!can(role, permission)) throw forbidden();
     c.set('member', { workspaceId, role, permission });

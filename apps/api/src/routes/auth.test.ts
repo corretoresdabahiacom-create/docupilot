@@ -3,7 +3,6 @@ import {
   Client,
   PASSWORD,
   createTestEnv,
-  eq,
   registerUser,
   schema,
   type TestEnv,
@@ -61,14 +60,27 @@ describe('cadastro', () => {
     expect(set).toContain('Secure');
   });
 
+  it('dois cadastros simultâneos com o mesmo e-mail: só um vence, o outro recebe 409', async () => {
+    const body = { email: 'corrida@example.com', password: PASSWORD, displayName: 'C' };
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => new Client(env).post('/api/auth/register', body)),
+    );
+    const codes = results.map((r) => r.status).sort();
+    expect(codes).toEqual([201, 409, 409, 409]);
+    expect(await env.fs.query('users')).toHaveLength(1);
+  });
+
   it('não armazena a senha nem o token em claro', async () => {
-    const { client } = await registerUser(env, 'c@example.com');
-    const u = (await env.db.select().from(schema.users))[0]!;
+    const { client, userId } = await registerUser(env, 'c@example.com');
+    const u = (await env.fs.get(`users/${userId}`))!;
     expect(u.passwordHash).not.toContain(PASSWORD);
     const token = client.cookie.split('=')[1]!;
-    const s = (await env.db.select().from(schema.sessions))[0]!;
-    expect(s.tokenHash).not.toBe(token);
-    expect(s.tokenHash).toMatch(/^[a-f0-9]{64}$/);
+    // o id do documento da sessão é o hash do token; o token em claro não existe no banco
+    const sessions = await env.fs.query('sessions');
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.id).not.toBe(token);
+    expect(sessions[0]!.id).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(sessions[0]!.data)).not.toContain(token);
   });
 
   it('rejeita e-mail duplicado e senha curta', async () => {
@@ -128,11 +140,13 @@ describe('login e sessão', () => {
     const locked = await c.post('/api/auth/login', { email: 'h@example.com', password: PASSWORD });
     expect(locked.status).toBe(429);
     expect(locked.json.error.code).toBe('RATE_LIMITED');
-    await env.db.update(schema.rateLimitCounters).set({ lockedUntil: Date.now() - 1 });
+    for (const r of await env.fs.query('rateLimits')) {
+      await env.fs.update(`rateLimits/${r.id}`, { lockedUntil: Date.now() - 1 });
+    }
     expect(
       (await c.post('/api/auth/login', { email: 'h@example.com', password: PASSWORD })).status,
     ).toBe(200);
-    expect(await env.db.select().from(schema.rateLimitCounters)).toHaveLength(0);
+    expect(await env.fs.query('rateLimits')).toHaveLength(0);
   });
 
   it('logout invalida a sessão no servidor', async () => {
@@ -150,14 +164,18 @@ describe('login e sessão', () => {
 
   it('rejeita sessão expirada', async () => {
     const { client } = await registerUser(env, 'j@example.com');
-    await env.db.update(schema.sessions).set({ expiresAt: Date.now() - 1 });
+    for (const r of await env.fs.query('sessions')) {
+      await env.fs.update(`sessions/${r.id}`, { expiresAt: Date.now() - 1 });
+    }
     expect((await client.get('/api/auth/me')).status).toBe(401);
   });
 
   it('rotaciona o token após 24h e o token antigo deixa de valer', async () => {
     const { client } = await registerUser(env, 'k@example.com');
     const before = client.cookie;
-    await env.db.update(schema.sessions).set({ rotatedAt: Date.now() - 25 * 60 * 60 * 1000 });
+    for (const r of await env.fs.query('sessions')) {
+      await env.fs.update(`sessions/${r.id}`, { rotatedAt: Date.now() - 25 * 60 * 60 * 1000 });
+    }
     expect((await client.get('/api/auth/me')).status).toBe(200);
     expect(client.cookie).not.toBe(before);
     const stale = new Client(env);
@@ -166,11 +184,8 @@ describe('login e sessão', () => {
   });
 
   it('não permite login de usuário suspenso', async () => {
-    await registerUser(env, 'l@example.com');
-    await env.db
-      .update(schema.users)
-      .set({ status: 'suspended' })
-      .where(eq(schema.users.email, 'l@example.com'));
+    const { userId } = await registerUser(env, 'l@example.com');
+    await env.fs.update(`users/${userId}`, { status: 'suspended' });
     const res = await new Client(env).post('/api/auth/login', {
       email: 'l@example.com',
       password: PASSWORD,

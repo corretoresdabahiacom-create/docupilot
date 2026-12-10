@@ -1,25 +1,24 @@
-import { asc, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import { loginSchema, registerSchema } from '@docupilot/shared';
 import { hashPassword, verifyPassword } from '../auth/password';
 import { cookieName, destroySession, newSessionValues } from '../auth/session';
 import { verifyTurnstile } from '../auth/turnstile';
-import {
-  rateLimitCounters,
-  organizationMembers,
-  organizations,
-  sessions,
-  userProfiles,
-  users,
-  workspaceMembers,
-  workspaces,
-} from '../db/schema';
-import { runBatch } from '../db/batch';
 import { AppError } from '../errors';
-import { auditEntry, clientIp, parseBody } from '../http';
+import { FirestoreError, type Write } from '../firestore/client';
+import { requireFirestore } from '../firestoreDeps';
+import { clientIp, parseBody } from '../http';
 import { clearSessionCookie, requireAuth, setSessionCookie } from '../middleware/auth';
-import type { AppVariables, Db } from '../types';
+import {
+  auditWrite,
+  findUserByEmail,
+  getRateLimit,
+  listWorkspaces,
+  rateLimitPath,
+  registerWrites,
+  sessionWrite,
+} from '../store/identity';
+import type { AppVariables } from '../types';
 
 export const authRoutes = new Hono<{ Variables: AppVariables }>();
 
@@ -33,60 +32,40 @@ function getDummyHash(iterations: number): Promise<string> {
   return dummyHash;
 }
 
-async function listWorkspaces(db: Db, userId: string) {
-  return (
-    db
-      .select({
-        id: workspaces.id,
-        name: workspaces.name,
-        isPersonal: workspaces.isPersonal,
-        role: workspaceMembers.role,
-      })
-      .from(workspaceMembers)
-      .innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
-      .where(eq(workspaceMembers.userId, userId))
-      // Pessoal primeiro e ordem estável: o front usa o primeiro como padrão.
-      .orderBy(desc(workspaces.isPersonal), asc(workspaces.name))
-  );
-}
-
 authRoutes.post('/register', async (c) => {
   const deps = c.get('deps');
-  const { db, config } = deps;
+  const { config } = deps;
+  const fs = requireFirestore(deps);
   const input = await parseBody(c, registerSchema);
   await verifyTurnstile(config, input.turnstileToken, clientIp(c));
 
-  const existing = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.email, input.email))
-    .limit(1);
-  if (existing.length > 0) throw new AppError('CONFLICT', 409, 'E-mail já cadastrado.');
+  if (await findUserByEmail(fs, input.email)) {
+    throw new AppError('CONFLICT', 409, 'E-mail já cadastrado.');
+  }
 
   const now = Date.now();
   const userId = crypto.randomUUID();
   const orgId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
   const passwordHash = await hashPassword(input.password, config.pbkdf2Iterations);
-  const session = await newSessionValues(userId, now, c.req.header('user-agent') ?? null);
+  const session = await newSessionValues(now, c.req.header('user-agent') ?? null);
 
   try {
-    await runBatch(db, [
-      db.insert(users).values({ id: userId, email: input.email, passwordHash }),
-      db.insert(userProfiles).values({ userId, displayName: input.displayName }),
-      db
-        .insert(organizations)
-        .values({ id: orgId, name: input.displayName, kind: 'personal', ownerUserId: userId }),
-      db.insert(organizationMembers).values({ organizationId: orgId, userId, role: 'owner' }),
-      db
-        .insert(workspaces)
-        .values({ id: workspaceId, organizationId: orgId, name: 'Pessoal', isPersonal: true }),
-      db.insert(workspaceMembers).values({ workspaceId, userId, role: 'owner' }),
-      db.insert(sessions).values(session.row),
-      auditEntry(db, { userId, workspaceId, action: 'auth.register' }),
-    ]);
+    // Atômico; o `create` do documento de e-mail falha se outro cadastro igual chegou antes.
+    await fs.commit(
+      await registerWrites({
+        userId,
+        orgId,
+        workspaceId,
+        email: input.email,
+        passwordHash,
+        displayName: input.displayName,
+        now,
+        session,
+      }),
+    );
   } catch (err) {
-    if (String(err).toLowerCase().includes('unique')) {
+    if (err instanceof FirestoreError && err.isAlreadyExists) {
       throw new AppError('CONFLICT', 409, 'E-mail já cadastrado.');
     }
     throw err;
@@ -100,28 +79,20 @@ authRoutes.post('/register', async (c) => {
 });
 
 authRoutes.post('/login', async (c) => {
-  const { db, config } = c.get('deps');
+  const deps = c.get('deps');
+  const { config } = deps;
+  const fs = requireFirestore(deps);
   const input = await parseBody(c, loginSchema);
   await verifyTurnstile(config, input.turnstileToken, clientIp(c));
 
   const now = Date.now();
   const counterKey = `login:${input.email}`;
-  const counterRows = await db
-    .select()
-    .from(rateLimitCounters)
-    .where(eq(rateLimitCounters.key, counterKey))
-    .limit(1);
-  const counter = counterRows[0];
+  const counter = await getRateLimit(fs, counterKey);
   if (counter?.lockedUntil && counter.lockedUntil > now) {
     throw new AppError('RATE_LIMITED', 429, 'Muitas tentativas. Tente novamente mais tarde.');
   }
 
-  const found = await db
-    .select({ id: users.id, passwordHash: users.passwordHash, status: users.status })
-    .from(users)
-    .where(eq(users.email, input.email))
-    .limit(1);
-  const user = found[0];
+  const user = await findUserByEmail(fs, input.email);
   const valid = await verifyPassword(
     input.password,
     user?.passwordHash ?? (await getDummyHash(config.pbkdf2Iterations)),
@@ -131,41 +102,36 @@ authRoutes.post('/login', async (c) => {
     const windowFresh = counter && now - counter.windowStart <= WINDOW_MS;
     const count = windowFresh ? counter.count + 1 : 1;
     const lockedUntil = count >= MAX_FAILURES ? now + WINDOW_MS : null;
-    if (counter) {
-      await db
-        .update(rateLimitCounters)
-        .set({ count, windowStart: windowFresh ? counter.windowStart : now, lockedUntil })
-        .where(eq(rateLimitCounters.key, counterKey));
-    } else {
-      await db
-        .insert(rateLimitCounters)
-        .values({ key: counterKey, count, windowStart: now, lockedUntil });
-    }
+    await fs.set(await rateLimitPath(counterKey), {
+      count,
+      windowStart: windowFresh ? counter.windowStart : now,
+      lockedUntil,
+    });
     throw new AppError('UNAUTHENTICATED', 401, 'E-mail ou senha inválidos.');
   }
 
-  const session = await newSessionValues(user.id, now, c.req.header('user-agent') ?? null);
-  const queries: unknown[] = [
-    db.insert(sessions).values(session.row),
-    auditEntry(db, { userId: user.id, action: 'auth.login' }),
+  const session = await newSessionValues(now, c.req.header('user-agent') ?? null);
+  const writes: Write[] = [
+    sessionWrite(user.id, session, now),
+    auditWrite({ userId: user.id, action: 'auth.login' }, now),
   ];
-  if (counter)
-    queries.push(db.delete(rateLimitCounters).where(eq(rateLimitCounters.key, counterKey)));
-  await runBatch(db, queries);
+  if (counter) writes.push({ op: 'delete', path: await rateLimitPath(counterKey) });
+  await fs.commit(writes);
 
   setSessionCookie(c, config.environment, session.token);
   return c.json({
     user: { id: user.id, email: input.email },
-    workspaces: await listWorkspaces(db, user.id),
+    workspaces: await listWorkspaces(fs, user.id),
   });
 });
 
 authRoutes.post('/logout', requireAuth, async (c) => {
-  const { db, config } = c.get('deps');
-  const token = getCookie(c, cookieName(config.environment));
-  if (token) await destroySession(db, token);
-  await auditEntry(db, { userId: c.get('user').id, action: 'auth.logout' });
-  clearSessionCookie(c, config.environment);
+  const deps = c.get('deps');
+  const fs = requireFirestore(deps);
+  const token = getCookie(c, cookieName(deps.config.environment));
+  if (token) await destroySession(fs, token);
+  await fs.commit([auditWrite({ userId: c.get('user').id, action: 'auth.logout' })]);
+  clearSessionCookie(c, deps.config.environment);
   return c.json({ ok: true });
 });
 
@@ -178,6 +144,6 @@ authRoutes.get('/me', requireAuth, async (c) => {
       displayName: user.displayName,
       isPlatformAdmin: user.isPlatformAdmin,
     },
-    workspaces: await listWorkspaces(c.get('deps').db, user.id),
+    workspaces: await listWorkspaces(requireFirestore(c.get('deps')), user.id),
   });
 });

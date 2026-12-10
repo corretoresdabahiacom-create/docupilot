@@ -4,12 +4,16 @@ import { migrate } from 'drizzle-orm/pglite/migrator';
 import { eq } from 'drizzle-orm';
 import { createApp } from '../app';
 import * as schema from '../db/schema';
+import { emulatorTokenProvider } from '../firestore/auth';
+import { Firestore } from '../firestore/client';
+import { membershipPath, wsMemberPath } from '../store/identity';
 import { MemoryStorage } from '../storage/memory';
 import type { AppConfig, Db } from '../types';
 
 export interface TestEnv {
   app: ReturnType<typeof createApp>;
   db: Db;
+  fs: Firestore;
   storage: MemoryStorage | null;
   config: AppConfig;
 }
@@ -23,6 +27,19 @@ export async function createTestEnv(
   await migrate(db as unknown as Parameters<typeof migrate>[0], {
     migrationsFolder: new URL('../../migrations', import.meta.url).pathname,
   });
+  // Firestore: um projeto do emulador por teste (isolamento total, sem limpeza). Exige o emulador
+  // de pé (`pnpm test` já o inicia); sem ele, falha com instrução clara.
+  const host = process.env.FIRESTORE_EMULATOR_HOST;
+  if (!host) {
+    throw new Error(
+      'FIRESTORE_EMULATOR_HOST não definido: rode os testes com `pnpm --filter @docupilot/api test`.',
+    );
+  }
+  const fs = new Firestore({
+    projectId: `demo-t${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`,
+    baseUrl: `http://${host}`,
+    tokenProvider: emulatorTokenProvider,
+  });
   const storage = opts.storage === false ? null : new MemoryStorage();
   const config: AppConfig = {
     environment: 'test',
@@ -30,7 +47,7 @@ export async function createTestEnv(
     pbkdf2Iterations: 1000,
     ...opts.config,
   };
-  return { app: createApp({ db, storage, config }), db, storage, config };
+  return { app: createApp({ db, fs, storage, config }), db, fs, storage, config };
 }
 
 /** Cliente de teste com jar de cookies. */
@@ -81,14 +98,60 @@ export async function registerUser(env: TestEnv, email: string, name = 'Teste') 
   });
   if (res.status !== 201)
     throw new Error(`register failed: ${res.status} ${JSON.stringify(res.json)}`);
-  return {
-    client,
-    userId: res.json.user.id as string,
-    workspaceId: res.json.workspaceId as string,
-  };
+  const userId = res.json.user.id as string;
+  const workspaceId = res.json.workspaceId as string;
+  await mirrorToLegacy(env, { userId, workspaceId, email, name });
+  return { client, userId, workspaceId };
+}
+
+/**
+ * TRANSITÓRIO (Fase 9): as rotas ainda não migradas leem usuários/workspaces do Postgres. Replica
+ * aqui, só nos testes, o que o cadastro gravou no Firestore. Some quando a última rota migrar.
+ */
+async function mirrorToLegacy(
+  env: TestEnv,
+  a: { userId: string; workspaceId: string; email: string; name: string },
+) {
+  const ws = await env.fs.get(`workspaces/${a.workspaceId}`);
+  const orgId = ws!.organizationId as string;
+  await env.db
+    .insert(schema.users)
+    .values({ id: a.userId, email: a.email, passwordHash: 'espelho' });
+  await env.db.insert(schema.userProfiles).values({ userId: a.userId, displayName: a.name });
+  await env.db
+    .insert(schema.organizations)
+    .values({ id: orgId, name: a.name, kind: 'personal', ownerUserId: a.userId });
+  await env.db
+    .insert(schema.organizationMembers)
+    .values({ organizationId: orgId, userId: a.userId, role: 'owner' });
+  await env.db
+    .insert(schema.workspaces)
+    .values({ id: a.workspaceId, organizationId: orgId, name: 'Pessoal', isPersonal: true });
+  await env.db
+    .insert(schema.workspaceMembers)
+    .values({ workspaceId: a.workspaceId, userId: a.userId, role: 'owner' });
 }
 
 export async function addMember(env: TestEnv, workspaceId: string, userId: string, role: string) {
+  const ws = await env.fs.get(`workspaces/${workspaceId}`);
+  const now = Date.now();
+  await env.fs.commit([
+    {
+      op: 'set',
+      path: wsMemberPath(workspaceId, userId),
+      data: { role, quotaBytes: null, createdAt: now },
+    },
+    {
+      op: 'set',
+      path: membershipPath(userId, workspaceId),
+      data: {
+        role,
+        name: (ws?.name as string) ?? 'Pessoal',
+        isPersonal: ws?.isPersonal === true,
+        createdAt: now,
+      },
+    },
+  ]);
   await env.db.insert(schema.workspaceMembers).values({ workspaceId, userId, role });
 }
 

@@ -4,6 +4,7 @@ import { MAX_ITERATIONS } from './auth/password';
 import { createApp } from './app';
 import * as schema from './db/schema';
 import { runRetention } from './retention';
+import { buildFirestore } from './firestore/factory';
 import { createStorage } from './storage';
 import type { AppConfig, AppDeps, Env } from './types';
 
@@ -17,7 +18,7 @@ function buildConfig(env: Env): AppConfig {
       .filter(Boolean),
     turnstileSecret: env.TURNSTILE_SECRET,
     piiKey: env.PII_ENCRYPTION_KEY,
-    databaseConfigured: Boolean(env.DATABASE_URL),
+    databaseConfigured: Boolean(env.DATABASE_URL) && Boolean(buildFirestore(env)),
     pbkdf2Iterations: Number.isFinite(iterations) && iterations > 0 ? iterations : MAX_ITERATIONS,
   };
 }
@@ -34,6 +35,7 @@ export default {
       : null;
     const app = createApp({
       db: (client ? drizzle(client, { schema }) : null) as unknown as AppDeps['db'],
+      fs: buildFirestore(env),
       storage: createStorage(env),
       config,
     });
