@@ -794,5 +794,20 @@
     "submit": "Send report",
     "sent": "We received your report and it will be reviewed. For safety, we do not say whether the content exists.",
     "privacy": "Do not paste document content here. We only record what you write and an anonymous identifier of your connection, to limit abuse."
+  },
+  "legal": {
+    "nav": "Legal documents",
+    "privacy": "Privacy policy",
+    "terms": "Terms of use",
+    "cookies": "Cookie policy",
+    "report": "Report content",
+    "contact": "Contact",
+    "acceptLabel": "I have read and accept the <terms>Terms of use</terms> and the <privacy>Privacy policy</privacy>.",
+    "collectionNotice": "We use your name and e-mail to create and protect your account; the password is stored only as a hash. We use no advertising or audience trackers. Learn more in the",
+    "gateTitle": "We updated our terms",
+    "gateIntro": "To keep using DocuPilot, please read and accept the current Terms of use and Privacy policy.",
+    "gateSubmit": "Accept and continue",
+    "onlyPortuguese": "This document is available in Portuguese only.",
+    "draft": "Draft: the company details have not been filled in yet and the text is awaiting legal review."
   }
 }

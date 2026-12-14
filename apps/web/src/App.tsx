@@ -1,7 +1,8 @@
 import { lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Navigate, Route, Routes } from 'react-router';
+import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { Layout } from './components/Layout';
+import { TermsGate } from './components/TermsGate';
 import { useMe } from './lib/queries';
 import { AuthPage } from './pages/AuthPage';
 import { DocumentsPage } from './pages/DocumentsPage';
@@ -40,16 +41,30 @@ const ProfilesPage = lazy(() =>
 );
 const TeamPage = lazy(() => import('./pages/TeamPage').then((m) => ({ default: m.TeamPage })));
 const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
+const LegalPage = lazy(() => import('./pages/LegalPage').then((m) => ({ default: m.LegalPage })));
 const ReportPage = lazy(() =>
   import('./pages/ReportPage').then((m) => ({ default: m.ReportPage })),
 );
+
+/** Páginas abertas a qualquer pessoa, mesmo sem aceite dos termos. */
+const PUBLIC_PATHS = ['/privacidade', '/termos', '/cookies', '/report'];
 
 export function App() {
   const { t } = useTranslation();
   const me = useMe();
   const signedIn = Boolean(me.data);
+  const { pathname } = useLocation();
 
   if (me.isPending) return <Layout signedIn={false}>{null}</Layout>;
+
+  // Quem ainda não aceitou a versão vigente dos termos só vê o aceite (e as páginas públicas).
+  if (signedIn && me.data?.user.termsAccepted === false && !PUBLIC_PATHS.includes(pathname)) {
+    return (
+      <Layout signedIn={signedIn}>
+        <TermsGate />
+      </Layout>
+    );
+  }
 
   return (
     <Layout signedIn={signedIn}>
@@ -123,6 +138,9 @@ export function App() {
             element={signedIn ? <NotificationsPage /> : <Navigate to="/login" replace />}
           />
           <Route path="/report" element={<ReportPage />} />
+          <Route path="/privacidade" element={<LegalPage doc="privacy" />} />
+          <Route path="/termos" element={<LegalPage doc="terms" />} />
+          <Route path="/cookies" element={<LegalPage doc="cookies" />} />
           <Route
             path="/admin"
             element={

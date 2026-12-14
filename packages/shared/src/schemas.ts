@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CANDIDATE_RULES, MAX_CANDIDATES, MAX_FIELD_OCCURRENCES } from './extraction';
 import { ALLOWED_MIME_TYPES } from './files';
 import { ASSIGNABLE_ROLES } from './roles';
+import { termsAcceptanceSchema } from './legal';
 import { MAX_CHARS_PER_PAGE, MAX_PAGES_PER_DOCUMENT, MAX_PAGES_PER_REQUEST } from './quotas';
 
 export const emailSchema = z.string().trim().toLowerCase().email().max(254);
@@ -9,12 +10,14 @@ export const emailSchema = z.string().trim().toLowerCase().email().max(254);
 /** Mínimo de 12 caracteres, sem exigir composição (orientação NIST). */
 export const passwordSchema = z.string().min(12).max(200);
 
-export const registerSchema = z.object({
-  email: emailSchema,
-  password: passwordSchema,
-  displayName: z.string().trim().min(1).max(100),
-  turnstileToken: z.string().min(1).optional(),
-});
+export const registerSchema = z
+  .object({
+    email: emailSchema,
+    password: passwordSchema,
+    displayName: z.string().trim().min(1).max(100),
+    turnstileToken: z.string().min(1).optional(),
+  })
+  .extend(termsAcceptanceSchema.shape);
 
 export const loginSchema = z.object({
   email: emailSchema,

@@ -55,6 +55,7 @@ export async function resolveSession(
     email: u.email,
     displayName: u.displayName,
     isPlatformAdmin: u.isPlatformAdmin,
+    termsVersion: u.termsVersion,
   };
   const sessionId = s.id as string;
   if (now - (s.rotatedAt as number) < ROTATE_AFTER_MS) return { user, sessionId };

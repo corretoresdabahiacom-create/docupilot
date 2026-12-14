@@ -794,5 +794,20 @@
     "submit": "Enviar denúncia",
     "sent": "Recebemos sua denúncia. Ela será analisada; por segurança, não informamos se o conteúdo existe.",
     "privacy": "Não envie o conteúdo do documento aqui. Registramos apenas o que você escrever e um identificador anônimo do seu acesso, para limitar abuso."
+  },
+  "legal": {
+    "nav": "Documentos legais",
+    "privacy": "Política de privacidade",
+    "terms": "Termos de uso",
+    "cookies": "Política de cookies",
+    "report": "Denunciar conteúdo",
+    "contact": "Contato",
+    "acceptLabel": "Li e aceito os <terms>Termos de uso</terms> e a <privacy>Política de privacidade</privacy>.",
+    "collectionNotice": "Usamos seu nome e e-mail para criar e proteger sua conta; a senha fica guardada só como hash. Não usamos rastreadores de publicidade nem de audiência. Saiba mais na",
+    "gateTitle": "Atualizamos os termos",
+    "gateIntro": "Para continuar usando o DocuPilot, leia e aceite a versão atual dos Termos de uso e da Política de privacidade.",
+    "gateSubmit": "Aceitar e continuar",
+    "onlyPortuguese": "Este documento está disponível só em português.",
+    "draft": "Rascunho: os dados da empresa ainda não foram preenchidos e o texto aguarda revisão jurídica."
   }
 }

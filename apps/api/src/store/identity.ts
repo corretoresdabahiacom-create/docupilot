@@ -34,6 +34,8 @@ export interface UserRecord {
   locale: string;
   theme: string;
   createdAt: number;
+  termsVersion: string | null;
+  termsAcceptedAt: number | null;
 }
 
 const toUser = (id: string, d: Doc): UserRecord => ({
@@ -46,6 +48,8 @@ const toUser = (id: string, d: Doc): UserRecord => ({
   locale: (d.locale as string) ?? 'pt',
   theme: (d.theme as string) ?? 'system',
   createdAt: d.createdAt as number,
+  termsVersion: (d.termsVersion as string | undefined) ?? null,
+  termsAcceptedAt: (d.termsAcceptedAt as number | undefined) ?? null,
 });
 
 export async function getUser(fs: Firestore, id: string): Promise<UserRecord | null> {
@@ -91,6 +95,8 @@ export interface NewAccount {
   email: string;
   passwordHash: string;
   displayName: string;
+  /** Versão dos termos aceita no cadastro (o schema só deixa passar a vigente). */
+  termsVersion: string;
   now: number;
   session: { id: string; tokenHash: string; expiresAt: number; userAgent: string | null };
 }
@@ -111,6 +117,8 @@ export async function registerWrites(a: NewAccount): Promise<Write[]> {
         displayName: a.displayName,
         locale: 'pt',
         theme: 'system',
+        termsVersion: a.termsVersion,
+        termsAcceptedAt: now,
         createdAt: now,
         updatedAt: now,
       },
@@ -150,6 +158,22 @@ export async function registerWrites(a: NewAccount): Promise<Write[]> {
     },
     sessionWrite(a.userId, a.session, now),
     auditWrite({ userId: a.userId, workspaceId: a.workspaceId, action: 'auth.register' }, now),
+    auditWrite(
+      { userId: a.userId, action: 'legal.terms_accepted', meta: { version: a.termsVersion } },
+      now,
+    ),
+  ];
+}
+
+/** Aceite (ou novo aceite) dos termos por um usuário que já existe. */
+export function termsAcceptWrites(userId: string, version: string, now = Date.now()): Write[] {
+  return [
+    {
+      op: 'update',
+      path: userPath(userId),
+      data: { termsVersion: version, termsAcceptedAt: now, updatedAt: now },
+    },
+    auditWrite({ userId, action: 'legal.terms_accepted', meta: { version } }, now),
   ];
 }
 

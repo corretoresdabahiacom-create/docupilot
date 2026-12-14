@@ -46,7 +46,15 @@ export interface WorkspaceSummary {
   role: string;
 }
 export interface Me {
-  user: { id: string; email: string; displayName: string; isPlatformAdmin?: boolean };
+  user: {
+    id: string;
+    email: string;
+    displayName: string;
+    isPlatformAdmin?: boolean;
+    /** Falso quando a versão vigente dos termos ainda não foi aceita. */
+    termsAccepted?: boolean;
+  };
+  termsVersion?: string;
   workspaces: WorkspaceSummary[];
 }
 export type DocumentStatus = 'needs_text' | 'extracted' | 'needs_ocr' | 'extraction_failed';

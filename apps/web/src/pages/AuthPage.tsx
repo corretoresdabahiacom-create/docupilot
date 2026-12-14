@@ -2,6 +2,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router';
+import { TERMS_VERSION } from '@docupilot/shared';
+import { TermsCheckbox } from '../components/TermsCheckbox';
 import { Turnstile } from '../components/Turnstile';
 import { Banner, Button, Card, Field } from '../components/ui';
 import { api, ApiError } from '../lib/api';
@@ -27,7 +29,13 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         body: {
           email: form.get('email'),
           password: form.get('password'),
-          ...(isRegister ? { displayName: form.get('displayName') } : {}),
+          ...(isRegister
+            ? {
+                displayName: form.get('displayName'),
+                acceptTerms: form.get('acceptTerms') === 'on',
+                termsVersion: TERMS_VERSION,
+              }
+            : {}),
           turnstileToken: token,
         },
       });
@@ -74,6 +82,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           minLength={isRegister ? 12 : 1}
           autoComplete={isRegister ? 'new-password' : 'current-password'}
         />
+        {isRegister && <TermsCheckbox id="accept-terms" />}
         <Turnstile onToken={onToken} />
         {error && (
           <Banner tone="error">
@@ -84,6 +93,14 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           {t(isRegister ? 'auth.submitRegister' : 'auth.submitLogin')}
         </Button>
       </form>
+      {isRegister && (
+        <p className="mt-3 text-xs text-[var(--muted)]">
+          {t('legal.collectionNotice')}{' '}
+          <Link className="underline" to="/privacidade">
+            {t('legal.privacy')}
+          </Link>
+        </p>
+      )}
       <p className="mt-4 text-sm text-[var(--muted)]">
         {t(isRegister ? 'auth.haveAccount' : 'auth.noAccount')}{' '}
         <Link className="underline" to={isRegister ? '/login' : '/register'}>

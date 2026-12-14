@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TERMS_VERSION } from '@docupilot/shared';
 import '../i18n';
 import i18n from '../i18n';
 import { AuthPage } from './AuthPage';
@@ -49,6 +50,7 @@ describe('AuthPage', () => {
     fireEvent.change(screen.getByLabelText('Nome'), { target: { value: 'Ana' } });
     fireEvent.change(screen.getByLabelText('E-mail'), { target: { value: 'ana@example.com' } });
     fireEvent.change(screen.getByLabelText('Senha'), { target: { value: 'uma senha bem longa' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Li e aceito/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Criar conta' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
@@ -56,6 +58,26 @@ describe('AuthPage', () => {
     expect(JSON.parse(init.body as string)).toMatchObject({
       displayName: 'Ana',
       email: 'ana@example.com',
+      acceptTerms: true,
+      termsVersion: TERMS_VERSION,
     });
+  });
+
+  it('cadastro tem aceite obrigatório, desmarcado, com links para termos e privacidade', () => {
+    renderPage('register');
+    const box = screen.getByRole('checkbox', { name: /Li e aceito/ });
+    expect(box).toBeRequired();
+    expect(box).not.toBeChecked();
+    expect(screen.getByRole('link', { name: 'Termos de uso' })).toHaveAttribute('href', '/termos');
+    expect(screen.getAllByRole('link', { name: 'Política de privacidade' })[0]).toHaveAttribute(
+      'href',
+      '/privacidade',
+    );
+    expect(screen.getByText(/Usamos seu nome e e-mail/)).toBeInTheDocument();
+  });
+
+  it('login não pede aceite', () => {
+    renderPage('login');
+    expect(screen.queryByRole('checkbox')).toBeNull();
   });
 });

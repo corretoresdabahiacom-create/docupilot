@@ -109,6 +109,7 @@ try {
   await page.getByLabel('Nome').fill('Ana Teste');
   await page.getByLabel('E-mail').fill(`ana${Date.now()}@example.com`);
   await page.getByLabel('Senha').fill('correct horse battery staple');
+  await page.getByRole('checkbox', { name: /Li e aceito/ }).check();
   await page.getByRole('button', { name: 'Criar conta' }).last().click();
   await page.getByRole('heading', { name: 'Enviar documento' }).waitFor();
   check('cadastro e login', true);
@@ -500,6 +501,7 @@ try {
   await guest.getByLabel('Nome').fill('Beto Convidado');
   await guest.getByLabel('E-mail').fill(`beto${Date.now()}@example.com`);
   await guest.getByLabel('Senha').fill('correct horse battery staple');
+  await guest.getByRole('checkbox', { name: /Li e aceito/ }).check();
   await guest.getByRole('button', { name: 'Criar conta' }).last().click();
   await guest.getByRole('button', { name: 'Aceitar convite' }).click();
   await guest.getByLabel('Workspace ativo').waitFor();
@@ -521,6 +523,7 @@ try {
   await adminPage.getByLabel('Nome').fill('Admin Teste');
   await adminPage.getByLabel('E-mail').fill(adminEmail);
   await adminPage.getByLabel('Senha').fill('correct horse battery staple');
+  await adminPage.getByRole('checkbox', { name: /Li e aceito/ }).check();
   await adminPage.getByRole('button', { name: 'Criar conta' }).last().click();
   await adminPage.getByRole('heading', { name: 'Enviar documento' }).waitFor();
   check(
