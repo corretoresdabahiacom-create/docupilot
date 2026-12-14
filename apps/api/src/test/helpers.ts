@@ -2,6 +2,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
 import { migrate } from 'drizzle-orm/pglite/migrator';
 import { eq } from 'drizzle-orm';
+import { TERMS_VERSION } from '@docupilot/shared';
 import { createApp } from '../app';
 import * as schema from '../db/schema';
 import { emulatorTokenProvider } from '../firestore/auth';
@@ -89,12 +90,16 @@ export class Client {
 
 export const PASSWORD = 'correct horse battery staple';
 
+/** Aceite dos termos que todo cadastro precisa enviar. */
+export const TERMS = { acceptTerms: true, termsVersion: TERMS_VERSION } as const;
+
 export async function registerUser(env: TestEnv, email: string, name = 'Teste') {
   const client = new Client(env);
   const res = await client.post('/api/auth/register', {
     email,
     password: PASSWORD,
     displayName: name,
+    ...TERMS,
   });
   if (res.status !== 201)
     throw new Error(`register failed: ${res.status} ${JSON.stringify(res.json)}`);

@@ -36,6 +36,14 @@ Teste de fumaça no navegador (Chromium): compile o front, suba `apps/api/e2e/se
 
 Custo zero, sem cartão. Nada é apresentado como operacional se não estiver configurado. Nunca inventar dado extraído. Nenhum parecer jurídico, contábil, médico ou fiscal. Nenhum documento enviado a terceiros sem consentimento registrado.
 
+## Documentos legais e aceite (LGPD)
+
+- Páginas públicas `/privacidade`, `/termos` e `/cookies` (rascunhos para revisão de advogado) e rodapé em todas as telas com razão social, CNPJ, endereço, contato e links legais.
+- **Antes de publicar**, preencha os marcadores em `apps/web/src/legal/company.ts` (`[RAZÃO SOCIAL]`, `[CNPJ]` etc.). Enquanto houver marcador, as páginas mostram o aviso de rascunho.
+- Cadastro exige marcar o aceite (desmarcado por padrão); o servidor recusa sem ele e grava a versão e a data no usuário, com auditoria (`legal.terms_accepted`).
+- A versão vigente fica em `packages/shared/src/legal.ts` (`TERMS_VERSION`). Ao trocá-la, quem aceitou a anterior vê a tela de novo aceite ao entrar (`POST /api/auth/terms/accept`).
+- Sem banner de cookies: o app só usa o cookie de sessão e armazenamento local de preferências, sem analytics nem pixel. Se algum rastreador for adicionado, será preciso um banner com consentimento.
+
 ## Fase 8 (administração e validação)
 
 - **Painel `/admin`** (só administrador da plataforma): totais, usuários (suspender/reativar), fila de denúncias, recursos (só desligar) e cotas. **Mostra apenas metadados**: nomes e conteúdo de documentos nunca aparecem. Quem não é admin recebe 404 na API e é redirecionado na tela.

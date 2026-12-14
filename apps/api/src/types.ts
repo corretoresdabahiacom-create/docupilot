@@ -62,6 +62,8 @@ export interface AuthUser {
   email: string;
   displayName: string;
   isPlatformAdmin: boolean;
+  /** Versão dos termos aceita pelo usuário (null se nunca aceitou). */
+  termsVersion: string | null;
 }
 
 export interface WorkspaceMember {

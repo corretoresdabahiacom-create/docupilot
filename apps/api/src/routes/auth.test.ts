@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { TERMS_VERSION } from '@docupilot/shared';
 import {
   Client,
   PASSWORD,
+  TERMS,
   createTestEnv,
   registerUser,
   schema,
@@ -34,6 +36,7 @@ describe('cadastro', () => {
       email: 'b@example.com',
       password: PASSWORD,
       displayName: 'B',
+      ...TERMS,
     });
     const set = res.headers.get('set-cookie') ?? '';
     expect(set).toContain('HttpOnly');
@@ -53,6 +56,7 @@ describe('cadastro', () => {
       email: 'p@example.com',
       password: PASSWORD,
       displayName: 'P',
+      ...TERMS,
       turnstileToken: 't',
     });
     const set = res.headers.get('set-cookie') ?? '';
@@ -61,7 +65,7 @@ describe('cadastro', () => {
   });
 
   it('dois cadastros simultâneos com o mesmo e-mail: só um vence, o outro recebe 409', async () => {
-    const body = { email: 'corrida@example.com', password: PASSWORD, displayName: 'C' };
+    const body = { email: 'corrida@example.com', password: PASSWORD, displayName: 'C', ...TERMS };
     const results = await Promise.all(
       Array.from({ length: 4 }, () => new Client(env).post('/api/auth/register', body)),
     );
@@ -90,12 +94,14 @@ describe('cadastro', () => {
       email: 'D@example.com',
       password: PASSWORD,
       displayName: 'D',
+      ...TERMS,
     });
     expect(dup.status).toBe(409);
     const weak = await c.post('/api/auth/register', {
       email: 'e@example.com',
       password: 'curta',
       displayName: 'E',
+      ...TERMS,
     });
     expect(weak.status).toBe(400);
     expect(weak.json.error.code).toBe('VALIDATION_ERROR');
@@ -205,7 +211,7 @@ describe('proteção CSRF por origem', () => {
   });
   it('bloqueia Origin não permitido e aceita o permitido', async () => {
     const c = new Client(env);
-    const body = { email: 'm@example.com', password: PASSWORD, displayName: 'M' };
+    const body = { email: 'm@example.com', password: PASSWORD, displayName: 'M', ...TERMS };
     expect((await c.post('/api/auth/register', body, { origin: 'https://evil.test' })).status).toBe(
       403,
     );
@@ -222,6 +228,7 @@ describe('Turnstile', () => {
       email: 'n@example.com',
       password: PASSWORD,
       displayName: 'N',
+      ...TERMS,
     });
     expect(res.status).toBe(503);
     expect(res.json.error.code).toBe('SERVICE_NOT_CONFIGURED');
@@ -239,7 +246,7 @@ describe('Turnstile', () => {
         fetchImpl: (async () => new Response(JSON.stringify({ success: false }))) as typeof fetch,
       },
     });
-    const body = { email: 'o@example.com', password: PASSWORD, displayName: 'O' };
+    const body = { email: 'o@example.com', password: PASSWORD, displayName: 'O', ...TERMS };
     expect((await new Client(ok).post('/api/auth/register', body)).status).toBe(400);
     expect(
       (await new Client(ok).post('/api/auth/register', { ...body, turnstileToken: 't' })).status,
@@ -265,5 +272,59 @@ describe('monetização desligada', () => {
       configured: false,
       provider: null,
     });
+  });
+});
+
+describe('aceite dos termos', () => {
+  it('cadastro sem aceite (ou com versão antiga) é recusado e não cria nada', async () => {
+    const c = new Client(env);
+    const base = { email: 'semaceite@example.com', password: PASSWORD, displayName: 'S' };
+    for (const body of [
+      base,
+      { ...base, acceptTerms: false, termsVersion: TERMS_VERSION },
+      { ...base, acceptTerms: true, termsVersion: '2000-01-01' },
+    ]) {
+      const res = await c.post('/api/auth/register', body);
+      expect(res.status).toBe(400);
+      expect(res.json.error.code).toBe('VALIDATION_ERROR');
+    }
+    expect(await env.fs.query('users')).toHaveLength(0);
+  });
+
+  it('cadastro grava versão e data do aceite, com auditoria', async () => {
+    const { client, userId } = await registerUser(env, 'aceite@example.com');
+    const u = (await env.fs.get(`users/${userId}`))!;
+    expect(u.termsVersion).toBe(TERMS_VERSION);
+    expect(typeof u.termsAcceptedAt).toBe('number');
+    const me = await client.get('/api/auth/me');
+    expect(me.json.user.termsAccepted).toBe(true);
+    expect(me.json.termsVersion).toBe(TERMS_VERSION);
+    const logs = await env.fs.query('auditLogs');
+    expect(logs.some((l) => l.data.action === 'legal.terms_accepted')).toBe(true);
+  });
+
+  it('quem aceitou versão anterior precisa aceitar de novo', async () => {
+    const { client, userId } = await registerUser(env, 'antigo@example.com');
+    await env.fs.update(`users/${userId}`, { termsVersion: '2020-01-01' });
+    expect((await client.get('/api/auth/me')).json.user.termsAccepted).toBe(false);
+
+    const recusa = await client.post('/api/auth/terms/accept', { acceptTerms: false });
+    expect(recusa.status).toBe(400);
+
+    const ok = await client.post('/api/auth/terms/accept', {
+      acceptTerms: true,
+      termsVersion: TERMS_VERSION,
+    });
+    expect(ok.status).toBe(200);
+    expect((await client.get('/api/auth/me')).json.user.termsAccepted).toBe(true);
+    expect((await env.fs.get(`users/${userId}`))!.termsVersion).toBe(TERMS_VERSION);
+  });
+
+  it('aceitar termos exige sessão', async () => {
+    const res = await new Client(env).post('/api/auth/terms/accept', {
+      acceptTerms: true,
+      termsVersion: TERMS_VERSION,
+    });
+    expect(res.status).toBe(401);
   });
 });

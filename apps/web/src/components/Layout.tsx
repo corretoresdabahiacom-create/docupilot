@@ -7,6 +7,7 @@ import { api } from '../lib/api';
 import { useNotifications } from '../lib/creation';
 import { setActiveWorkspaceId, useActiveWorkspace, useMe } from '../lib/queries';
 import { applyTheme, getThemePref, type ThemePref } from '../lib/theme';
+import { Footer } from './Footer';
 import { Banner, Button } from './ui';
 
 function useOnline(): boolean {
@@ -149,6 +150,7 @@ export function Layout({ children, signedIn }: { children: ReactNode; signedIn: 
       </header>
       {!online && <Banner>{t('status.offline')}</Banner>}
       <main className="flex flex-col gap-4">{children}</main>
+      <Footer />
     </div>
   );
 }

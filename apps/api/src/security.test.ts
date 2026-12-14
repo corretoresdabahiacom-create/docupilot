@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addMember, Client, createTestEnv, registerUser } from './test/helpers';
+import { addMember, Client, createTestEnv, registerUser, TERMS } from './test/helpers';
 
 /**
  * Revisão de segurança automatizada (Fase 8): percorre TODAS as rotas registradas na API, então
@@ -127,6 +127,7 @@ describe('revisão de segurança automatizada', () => {
         email: 'cookie@example.com',
         password: 'correct horse battery staple',
         displayName: 'C',
+        ...TERMS,
       }),
     });
     const cookie = res.headers.get('set-cookie') ?? '';

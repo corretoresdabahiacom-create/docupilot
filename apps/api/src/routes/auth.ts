@@ -1,6 +1,11 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
-import { loginSchema, registerSchema } from '@docupilot/shared';
+import {
+  loginSchema,
+  registerSchema,
+  TERMS_VERSION,
+  termsAcceptanceSchema,
+} from '@docupilot/shared';
 import { hashPassword, verifyPassword } from '../auth/password';
 import { cookieName, destroySession, newSessionValues } from '../auth/session';
 import { verifyTurnstile } from '../auth/turnstile';
@@ -17,6 +22,7 @@ import {
   rateLimitPath,
   registerWrites,
   sessionWrite,
+  termsAcceptWrites,
 } from '../store/identity';
 import type { AppVariables } from '../types';
 
@@ -60,6 +66,7 @@ authRoutes.post('/register', async (c) => {
         email: input.email,
         passwordHash,
         displayName: input.displayName,
+        termsVersion: input.termsVersion,
         now,
         session,
       }),
@@ -143,7 +150,21 @@ authRoutes.get('/me', requireAuth, async (c) => {
       email: user.email,
       displayName: user.displayName,
       isPlatformAdmin: user.isPlatformAdmin,
+      // Falso para quem aceitou uma versão anterior (ou nenhuma): o front pede o novo aceite.
+      termsAccepted: user.termsVersion === TERMS_VERSION,
     },
+    termsVersion: TERMS_VERSION,
     workspaces: await listWorkspaces(requireFirestore(c.get('deps')), user.id),
   });
+});
+
+/** Novo aceite dos termos (quem se cadastrou antes da versão vigente). */
+authRoutes.post('/terms/accept', requireAuth, async (c) => {
+  const fs = requireFirestore(c.get('deps'));
+  const user = c.get('user');
+  const { termsVersion } = await parseBody(c, termsAcceptanceSchema);
+  if (user.termsVersion !== termsVersion) {
+    await fs.commit(termsAcceptWrites(user.id, termsVersion));
+  }
+  return c.json({ termsAccepted: true, termsVersion });
 });
