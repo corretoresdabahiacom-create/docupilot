@@ -7,7 +7,33 @@ import { MAX_CHARS_PER_PAGE, MAX_PAGES_PER_DOCUMENT, MAX_PAGES_PER_REQUEST } fro
 export const emailSchema = z.string().trim().toLowerCase().email().max(254);
 
 /** Mínimo de 12 caracteres, sem exigir composição (orientação NIST). */
-export const passwordSchema = z.string().min(12).max(200);
+const COMMON_PASSWORDS = new Set([
+  'password1234',
+  'password12345',
+  'passw0rd1234',
+  '123456789012',
+  '1234567890123',
+  '012345678901',
+  'qwertyuiop12',
+  'qwertyuiopas',
+  'qwerty123456',
+  '1q2w3e4r5t6y',
+  'abcdefghijkl',
+  'iloveyou1234',
+  'senha1234567',
+  'senha123456',
+  'minhasenha123',
+  'brasil123456',
+  'mudar1234567',
+  'administrator',
+]);
+/** Recusa senhas triviais: lista curta de comuns, poucos caracteres distintos ou só dígitos em sequência. */
+const notTrivial = (pw: string) => !COMMON_PASSWORDS.has(pw.toLowerCase()) && new Set(pw).size >= 5;
+export const passwordSchema = z
+  .string()
+  .min(12)
+  .max(200)
+  .refine(notTrivial, { message: 'Senha comum demais.' });
 
 export const registerSchema = z.object({
   email: emailSchema,

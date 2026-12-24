@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { secureHeaders } from 'hono/secure-headers';
 import { AppError } from './errors';
 import { csrfOrigin } from './middleware/origin';
@@ -44,7 +45,32 @@ export function createApp(deps: AppDeps) {
     }
     await next();
   });
+  // IDs na URL nunca contêm `/` nem `..` (um `%2F` viraria outro caminho no banco): 404 antes de rotear.
+  app.use('*', async (c, next) => {
+    const bad = c.req.path.split('/').some((raw) => {
+      try {
+        const s = decodeURIComponent(raw);
+        return (
+          s === '..' || s === '.' || /[/\\%]/.test(s) || [...s].some((ch) => ch.charCodeAt(0) < 32)
+        );
+      } catch {
+        return true;
+      }
+    });
+    if (bad)
+      return c.json({ error: { code: 'NOT_FOUND', message: 'Recurso não encontrado.' } }, 404);
+    await next();
+  });
   app.use('*', csrfOrigin);
+  // Cadastro/login só recebem JSON minúsculo: barra corpo gigante antes de lê-lo (413).
+  app.use(
+    '/auth/*',
+    bodyLimit({
+      maxSize: 16 * 1024,
+      onError: (c) =>
+        c.json({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'Corpo grande demais.' } }, 413),
+    }),
+  );
 
   // Monetização desligada (R7): qualquer rota de cobrança responde 404.
   app.all('/billing/*', (c) =>

@@ -139,7 +139,9 @@ describe('login e sessão', () => {
     expect(
       (await c.post('/api/auth/login', { email: 'h@example.com', password: PASSWORD })).status,
     ).toBe(200);
-    expect(await env.fs.query('rateLimits')).toHaveLength(0);
+    // Sobram só os contadores de volume (cadastro/origem); o de falhas do e-mail some.
+    const left = await env.fs.query('rateLimits');
+    expect(left).toHaveLength(2);
   });
 
   it('logout invalida a sessão no servidor', async () => {

@@ -67,6 +67,7 @@ const OPS: Record<Op, string> = {
 const FIELD_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_BATCH = 500;
 
+const SEGMENT_RE = /^[A-Za-z0-9_.:@+=-]{1,200}$/;
 const field = (f: string) => {
   if (f !== '__name__' && !FIELD_RE.test(f)) throw new TypeError(`nome de campo inválido: ${f}`);
   return f;
@@ -86,8 +87,10 @@ export class Firestore {
   }
 
   private name(path: string) {
-    if (path.split('/').length % 2 !== 0)
-      throw new TypeError(`caminho de documento inválido: ${path}`);
+    const segs = path.split('/');
+    // Falha fechado: ids vindos da rede não podem virar outro caminho (`/`, `..`) nem query (`?`, `#`).
+    if (segs.length % 2 !== 0 || segs.some((s) => !SEGMENT_RE.test(s) || s === '.' || s === '..'))
+      throw new TypeError('caminho de documento inválido');
     return `${this.root}/${path}`;
   }
 

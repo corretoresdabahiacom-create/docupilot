@@ -272,3 +272,36 @@ export function newWorkspaceWrites(a: {
     },
   ];
 }
+
+/**
+ * Conta uma tentativa na janela; devolve `false` quando o limite já foi atingido.
+ * `exact`: transação (simultâneas não furam o limite, mas disputam o mesmo documento).
+ * shortcut: sem `exact` é leitura+gravação simples, pode deixar passar poucas tentativas
+ * em rajada; basta para cadastro/login e não trava cadastros concorrentes.
+ */
+export async function hitRateLimit(
+  fs: Firestore,
+  key: string,
+  max: number,
+  windowMs: number,
+  exact = false,
+): Promise<boolean> {
+  const path = await rateLimitPath(key);
+  const now = Date.now();
+  const step = (row: Doc | null): Doc | null => {
+    if (!row || (row.windowStart as number) <= now - windowMs) {
+      return { count: 1, windowStart: now, lockedUntil: null };
+    }
+    return (row.count as number) >= max ? null : { ...row, count: (row.count as number) + 1 };
+  };
+  if (!exact) {
+    const data = step(await fs.get(path));
+    if (data) await fs.set(path, data);
+    return data !== null;
+  }
+  return fs.transaction(async (tx) => {
+    const data = step(await tx.get(path));
+    if (data) tx.write({ op: 'set', path, data });
+    return data !== null;
+  });
+}

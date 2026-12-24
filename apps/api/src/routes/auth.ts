@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { getCookie } from 'hono/cookie';
 import { loginSchema, registerSchema } from '@docupilot/shared';
+import { sha256Hex } from '../auth/crypto';
 import { hashPassword, verifyPassword } from '../auth/password';
 import { cookieName, destroySession, newSessionValues } from '../auth/session';
 import { verifyTurnstile } from '../auth/turnstile';
@@ -13,6 +14,7 @@ import {
   auditWrite,
   findUserByEmail,
   getRateLimit,
+  hitRateLimit,
   listWorkspaces,
   rateLimitPath,
   registerWrites,
@@ -24,6 +26,9 @@ export const authRoutes = new Hono<{ Variables: AppVariables }>();
 
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES = 5;
+const MAX_REGISTRATIONS_PER_HOUR = 20;
+const MAX_LOGINS_PER_IP = 30;
+const ipKey = async (ip: string | null) => (await sha256Hex(ip ?? 'unknown')).slice(0, 32);
 
 let dummyHash: Promise<string> | undefined;
 /** Hash descartável para igualar o tempo de resposta quando o e-mail não existe. */
@@ -38,6 +43,16 @@ authRoutes.post('/register', async (c) => {
   const fs = requireFirestore(deps);
   const input = await parseBody(c, registerSchema);
   await verifyTurnstile(config, input.turnstileToken, clientIp(c));
+  if (
+    !(await hitRateLimit(
+      fs,
+      `register:${await ipKey(clientIp(c))}`,
+      MAX_REGISTRATIONS_PER_HOUR,
+      3_600_000,
+    ))
+  ) {
+    throw new AppError('RATE_LIMITED', 429, 'Muitas tentativas. Tente novamente mais tarde.');
+  }
 
   if (await findUserByEmail(fs, input.email)) {
     throw new AppError('CONFLICT', 409, 'E-mail já cadastrado.');
@@ -86,7 +101,14 @@ authRoutes.post('/login', async (c) => {
   await verifyTurnstile(config, input.turnstileToken, clientIp(c));
 
   const now = Date.now();
-  const counterKey = `login:${input.email}`;
+  // O bloqueio vale para (e-mail + origem): quem erra a senha de outra pessoa tranca só a si mesmo,
+  // nunca o dono da conta. O teto por origem trava varredura de várias contas a partir de um IP.
+  // shortcut: botnet com muitos IPs não é contida por contador, só pelo Turnstile; revisar com WAF.
+  const ip = await ipKey(clientIp(c));
+  const counterKey = `login:${ip}:${input.email}`;
+  if (!(await hitRateLimit(fs, `loginip:${ip}`, MAX_LOGINS_PER_IP, WINDOW_MS))) {
+    throw new AppError('RATE_LIMITED', 429, 'Muitas tentativas. Tente novamente mais tarde.');
+  }
   const counter = await getRateLimit(fs, counterKey);
   if (counter?.lockedUntil && counter.lockedUntil > now) {
     throw new AppError('RATE_LIMITED', 429, 'Muitas tentativas. Tente novamente mais tarde.');
